@@ -47,6 +47,17 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// Create a consistent WAL-safe SQLite snapshot via VACUUM INTO.
+    Backup {
+        /// Output snapshot file path (must not already exist unless --overwrite is set).
+        #[arg(long)]
+        out: PathBuf,
+        /// Atomically replace an existing snapshot file at --out.
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+    /// Verify a SQLite database or restored snapshot (PRAGMA integrity_check + row counts).
+    Verify,
 }
 
 #[derive(Subcommand)]
@@ -118,6 +129,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(Command::Device { action }) => {
             let pool = db::open_pool(&cli.db_path).await?;
             handle_device_cli(&pool, action).await?;
+        }
+        Some(Command::Backup { out, overwrite }) => {
+            let pool = db::open_pool(&cli.db_path).await?;
+            db::backup_database(&pool, &out, overwrite).await?;
+            let summary = db::verify_database(&out).await?;
+            println!(
+                "Snapshot written to {} (integrity_check={}, devices={}, raw_events={}, events={}, connector_state={}, coverage={})",
+                out.display(),
+                summary.integrity_check,
+                summary.devices_count,
+                summary.raw_events_count,
+                summary.events_count,
+                summary.connector_state_count,
+                summary.coverage_count,
+            );
+        }
+        Some(Command::Verify) => {
+            let summary = db::verify_database(&cli.db_path).await?;
+            println!("path: {}", cli.db_path.display());
+            println!("integrity_check: {}", summary.integrity_check);
+            println!("devices:         {}", summary.devices_count);
+            println!("raw_events:      {}", summary.raw_events_count);
+            println!("events:          {}", summary.events_count);
+            println!("connector_state: {}", summary.connector_state_count);
+            println!("coverage:        {}", summary.coverage_count);
+            if summary.integrity_check != "ok" {
+                return Err(format!("SQLite integrity check failed: {}", summary.integrity_check).into());
+            }
         }
     }
 
