@@ -1,18 +1,20 @@
+mod api;
+mod dashboard;
 mod db;
 mod devices;
 mod ingest;
+mod queries;
 
 use std::{net::SocketAddr, path::PathBuf};
 
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    response::Html,
     routing::{get, post},
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
-use telemetry_core::{DeviceKind, MAX_INGEST_BODY_BYTES, PROJECT_NAME};
+use telemetry_core::{DeviceKind, MAX_INGEST_BODY_BYTES};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -83,12 +85,17 @@ impl From<CliDeviceKind> for DeviceKind {
 /// Builds the Axum router with shared SQLite state and body-size guardrails.
 pub fn build_router(pool: SqlitePool) -> Router {
     Router::new()
-        .route("/", get(hello_world))
+        .route("/", get(dashboard::index))
+        .route("/partials/events", get(dashboard::events_partial))
+        .route("/static/htmx.min.js", get(dashboard::htmx_js))
         .route("/health", get(health))
         .route(
             "/v1/ingest",
             post(ingest::handle_ingest).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
         )
+        .route("/v1/events", get(api::get_events))
+        .route("/v1/devices", get(api::get_devices))
+        .route("/v1/coverage", get(api::get_coverage))
         .with_state(pool)
 }
 
@@ -196,25 +203,6 @@ async fn run_server(
         .await?;
 
     Ok(())
-}
-
-async fn hello_world() -> Html<String> {
-    Html(format!(
-        "<!doctype html>
-<html lang=\"en\">
-<head>
-  <meta charset=\"utf-8\">
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-  <title>{PROJECT_NAME}</title>
-</head>
-<body>
-  <main>
-    <h1>{PROJECT_NAME}</h1>
-    <p>Hello over Tailscale! Phase 0 is alive.</p>
-  </main>
-</body>
-</html>"
-    ))
 }
 
 async fn health() -> &'static str {
