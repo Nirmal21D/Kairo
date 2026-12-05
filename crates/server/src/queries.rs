@@ -141,6 +141,41 @@ pub struct CoverageView {
     pub updated_at_utc_ms: i64,
 }
 
+#[derive(Debug, FromRow)]
+struct RawConnectorRow {
+    connector: String,
+    backfill_done: i64,
+    last_run_utc_ms: Option<i64>,
+    last_success_utc_ms: Option<i64>,
+    last_error: Option<String>,
+    updated_at_utc_ms: i64,
+}
+
+/// Health and cursor status for a pull/import connector returned by `GET /v1/connectors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectorView {
+    pub connector: String,
+    pub backfill_done: bool,
+    pub last_run_utc_ms: Option<i64>,
+    pub last_success_utc_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub updated_at_utc_ms: i64,
+}
+
+/// Basic track-count summary for ListenBrainz listens (durations are approximate, so counts are shown).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MusicSummary {
+    pub total_listens: i64,
+    pub listens_last_24h: i64,
+    pub top_artists: Vec<ArtistCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ArtistCount {
+    pub artist_name: String,
+    pub listen_count: i64,
+}
+
 /// Queries normalized events newest-first using optional time, source, and device filters.
 pub async fn list_events(
     pool: &SqlitePool,
@@ -258,4 +293,64 @@ pub async fn list_coverage(
     qb.push_bind(limit);
 
     qb.build_query_as::<CoverageView>().fetch_all(pool).await
+}
+
+/// Lists all pull/import connectors and their health/backfill state.
+pub async fn list_connectors(pool: &SqlitePool) -> Result<Vec<ConnectorView>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, RawConnectorRow>(
+        "SELECT connector, backfill_done, last_run_utc_ms, last_success_utc_ms,
+                last_error, updated_at_utc_ms
+         FROM connector_state
+         ORDER BY connector ASC;",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ConnectorView {
+            connector: r.connector,
+            backfill_done: r.backfill_done == 1,
+            last_run_utc_ms: r.last_run_utc_ms,
+            last_success_utc_ms: r.last_success_utc_ms,
+            last_error: r.last_error,
+            updated_at_utc_ms: r.updated_at_utc_ms,
+        })
+        .collect())
+}
+
+/// Computes basic listening totals and top artists from `kind = 'listen'` events.
+pub async fn get_music_summary(pool: &SqlitePool) -> Result<MusicSummary, sqlx::Error> {
+    let since_24h_ms = devices::now_utc_ms().saturating_sub(86_400 * 1000);
+
+    let (total_listens,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'listen';")
+            .fetch_one(pool)
+            .await?;
+
+    let (listens_last_24h,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM events WHERE kind = 'listen' AND start_utc_ms >= ?;",
+    )
+    .bind(since_24h_ms)
+    .fetch_one(pool)
+    .await?;
+
+    let top_artists = sqlx::query_as::<_, ArtistCount>(
+        "SELECT json_extract(metadata, '$.artist_name') AS artist_name,
+                COUNT(*) AS listen_count
+         FROM events
+         WHERE kind = 'listen'
+           AND json_extract(metadata, '$.artist_name') IS NOT NULL
+         GROUP BY artist_name
+         ORDER BY listen_count DESC, artist_name ASC
+         LIMIT 5;",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(MusicSummary {
+        total_listens,
+        listens_last_24h,
+        top_artists,
+    })
 }

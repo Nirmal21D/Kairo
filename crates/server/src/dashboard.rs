@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 use telemetry_core::PROJECT_NAME;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
-use crate::queries::{self, EventQuery, EventView};
+use crate::queries::{self, ConnectorView, EventQuery, EventView, MusicSummary};
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
 const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
@@ -20,6 +20,8 @@ body { margin: 0 auto; max-width: 880px; padding: 1rem; line-height: 1.45; }
 header { margin-bottom: 1rem; border-bottom: 1px solid #8884; padding-bottom: 0.75rem; }
 h1 { margin: 0 0 0.25rem 0; font-size: 1.35rem; }
 .subtitle { margin: 0; opacity: 0.75; font-size: 0.9rem; }
+.summary-box { border: 1px solid #8884; border-radius: 6px; padding: 0.7rem 0.85rem; margin: 0.85rem 0; font-size: 0.9rem; }
+.summary-title { font-weight: 600; margin-bottom: 0.25rem; }
 form.filters { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: end; margin: 1rem 0; }
 label { display: flex; flex-direction: column; font-size: 0.82rem; gap: 0.25rem; }
 select, button { padding: 0.4rem 0.6rem; font-size: 0.9rem; }
@@ -59,6 +61,12 @@ pub async fn index(
     let devices = queries::list_device_views(&pool)
         .await
         .map_err(internal_err)?;
+    let music_summary = queries::get_music_summary(&pool)
+        .await
+        .map_err(internal_err)?;
+    let connectors = queries::list_connectors(&pool)
+        .await
+        .map_err(internal_err)?;
 
     let selected_source = filter.clean_source().unwrap_or("");
     let selected_device = filter.clean_device().unwrap_or("");
@@ -78,14 +86,18 @@ pub async fn index(
                 header {
                     h1 { (PROJECT_NAME) }
                     p class="subtitle" {
-                        "Phase 1 Timeline · "
-                        a href="/v1/events" { "JSON /v1/events" }
+                        "Timeline · "
+                        a href="/v1/events" { "/v1/events" }
                         " · "
                         a href="/v1/devices" { "/v1/devices" }
                         " · "
                         a href="/v1/coverage" { "/v1/coverage" }
+                        " · "
+                        a href="/v1/connectors" { "/v1/connectors" }
                     }
                 }
+
+                (render_music_summary(&music_summary, &connectors))
 
                 form class="filters"
                     hx-get="/partials/events"
@@ -166,17 +178,66 @@ fn render_events_list(events: &[EventView]) -> Markup {
     }
 }
 
+fn render_music_summary(summary: &MusicSummary, connectors: &[ConnectorView]) -> Markup {
+    let lb = connectors.iter().find(|c| c.connector == "listenbrainz");
+    if summary.total_listens == 0 && lb.is_none() {
+        return html! {};
+    }
+
+    html! {
+        section class="summary-box" {
+            div class="summary-title" {
+                "Music (ListenBrainz) · "
+                a href="/?source=listenbrainz" { "Show music timeline" }
+                @if let Some(c) = lb {
+                    span class="badge" {
+                        @if c.backfill_done { "backfill done" } @else { "backfilling" }
+                    }
+                    @if let Some(err) = &c.last_error {
+                        span class="badge badge-warn" { "error: " (err) }
+                    }
+                }
+            }
+            div {
+                "Listens: " (summary.total_listens) " total · " (summary.listens_last_24h) " in last 24h"
+                @if !summary.top_artists.is_empty() {
+                    " · Top artists: "
+                    @for (idx, a) in summary.top_artists.iter().enumerate() {
+                        @if idx > 0 { ", " }
+                        (a.artist_name) " (" (a.listen_count) ")"
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn render_event_card(ev: &EventView) -> Markup {
     let local_time = format_local_time(ev.start_utc_ms, ev.tz_offset_secs);
     let duration_ms = ev.end_utc_ms.saturating_sub(ev.start_utc_ms);
     let has_skew = has_future_flag(&ev.metadata);
     let meta_pretty = serde_json::to_string_pretty(&ev.metadata).unwrap_or_else(|_| "{}".to_owned());
+    let listen_label = if ev.kind == "listen" {
+        let track = ev.metadata.get("track_name").and_then(Value::as_str);
+        let artist = ev.metadata.get("artist_name").and_then(Value::as_str);
+        match (track, artist) {
+            (Some(t), Some(a)) => Some(format!("{t} — {a}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     html! {
         article class="event-card" {
             div class="event-top" {
                 span {
-                    (ev.source) " · " (ev.kind)
+                    @if let Some(label) = &listen_label {
+                        (label)
+                        span class="badge" { (ev.source) }
+                    } @else {
+                        (ev.source) " · " (ev.kind)
+                    }
                     @if let Some(dev_name) = &ev.device_name {
                         span class="badge" { (dev_name) }
                     }

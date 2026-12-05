@@ -3,6 +3,7 @@ mod dashboard;
 mod db;
 mod devices;
 mod ingest;
+mod listenbrainz;
 mod queries;
 
 use std::{net::SocketAddr, path::PathBuf};
@@ -107,6 +108,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/v1/events", get(api::get_events))
         .route("/v1/devices", get(api::get_devices))
         .route("/v1/coverage", get(api::get_coverage))
+        .route("/v1/connectors", get(api::get_connectors))
         .with_state(pool)
 }
 
@@ -233,6 +235,20 @@ async fn run_server(
     let pool = db::open_pool(db_path).await?;
     tracing::info!(path = %db_path.display(), "database ready (WAL + migrations applied)");
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let poller_handle = match listenbrainz::ListenBrainzConfig::from_env() {
+        Ok(Some(lb_cfg)) => Some(listenbrainz::spawn_poller(
+            pool.clone(),
+            lb_cfg,
+            shutdown_rx,
+        )),
+        Ok(None) => {
+            tracing::info!("LISTENBRAINZ_USER not set; ListenBrainz poller disabled");
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+
     let app = build_router(pool);
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
@@ -240,6 +256,11 @@ async fn run_server(
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = poller_handle {
+        let _ = handle.await;
+    }
 
     Ok(())
 }

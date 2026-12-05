@@ -7,7 +7,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::queries::{self, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView};
+use crate::queries::{
+    self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EventsResponse {
@@ -25,6 +27,12 @@ pub struct DevicesResponse {
 pub struct CoverageResponse {
     pub count: usize,
     pub coverage: Vec<CoverageView>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConnectorsResponse {
+    pub count: usize,
+    pub connectors: Vec<ConnectorView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,6 +88,17 @@ pub async fn get_coverage(
     Ok(Json(CoverageResponse {
         count: coverage.len(),
         coverage,
+    }))
+}
+
+/// `GET /v1/connectors` — returns health, error state, and backfill progress for pull connectors.
+pub async fn get_connectors(
+    State(pool): State<SqlitePool>,
+) -> Result<Json<ConnectorsResponse>, ApiError> {
+    let connectors = queries::list_connectors(&pool).await?;
+    Ok(Json(ConnectorsResponse {
+        count: connectors.len(),
+        connectors,
     }))
 }
 
@@ -244,6 +263,52 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(partial_html.contains("screen_session"));
         assert!(!partial_html.contains("wezterm"));
+
+        // Seed connector_state and a listen event to verify GET /v1/connectors + Music summary.
+        sqlx::query(
+            "INSERT INTO connector_state (connector, backfill_done, last_run_utc_ms, last_success_utc_ms, last_error, updated_at_utc_ms)
+             VALUES ('listenbrainz', 1, ?, ?, NULL, ?);",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO raw_events (id, source, external_id, received_at_utc_ms, payload)
+             VALUES ('raw-lb-1', 'listenbrainz', '1000:msid-1', ?, '{}');",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO events (id, raw_event_id, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms)
+             VALUES ('ev-lb-1', 'raw-lb-1', 'listenbrainz', 'listen', '1000:msid-1', ?, ?, 19800, 180.0, '{\"track_name\":\"Nutshell\",\"artist_name\":\"Alice In Chains\"}', ?);",
+        )
+        .bind(now - 60_000)
+        .bind(now - 60_000 + 180_000)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (status, conn_body) = get_bytes(&app, "/v1/connectors").await;
+        assert_eq!(status, StatusCode::OK);
+        let conn_parsed: ConnectorsResponse = serde_json::from_str(&conn_body).unwrap();
+        assert_eq!(conn_parsed.count, 1);
+        assert_eq!(conn_parsed.connectors[0].connector, "listenbrainz");
+        assert!(conn_parsed.connectors[0].backfill_done);
+        assert!(conn_parsed.connectors[0].last_error.is_none());
+
+        let (status, ui_with_music) = get_bytes(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(ui_with_music.contains("Music (ListenBrainz)"));
+        assert!(ui_with_music.contains("Alice In Chains (1)"));
+        assert!(ui_with_music.contains("Nutshell — Alice In Chains"));
 
         cleanup(pool, path).await;
     }
