@@ -1,4 +1,6 @@
-use std::net::SocketAddr;
+mod db;
+
+use std::{net::SocketAddr, path::PathBuf};
 
 use axum::{Router, response::Html, routing::get};
 use telemetry_core::PROJECT_NAME;
@@ -13,6 +15,14 @@ async fn main() {
                 .unwrap_or_else(|_| EnvFilter::new("info,telemetry_server=debug")),
         )
         .init();
+
+    let db_path = std::env::var("TELEMETRY_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("telemetry-dev.db"));
+    let _pool = db::open_pool(&db_path)
+        .await
+        .expect("failed to open SQLite database and run migrations");
+    tracing::info!(path = %db_path.display(), "database ready (WAL + migrations applied)");
 
     // Default to loopback so the server never accidentally exposes itself on 0.0.0.0.
     // On the Inspiron, TELEMETRY_BIND is set to <tailscale-ip>:8080 in /etc/telemetry-hub/env.

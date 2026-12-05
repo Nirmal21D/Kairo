@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+sqlx.workspace = true
 telemetry-core = { path = "../core" }
 tokio.workspace = true
 tracing.workspace = true
