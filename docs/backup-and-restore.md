@@ -1,0 +1,77 @@
+# Backup and Restore Procedure
+
+> [!CAUTION]
+> **Store your `restic` repository password in a password manager** (and optionally an offline backup). If you lose the repository password, encrypted backups cannot be recovered.
+
+## Why we never copy the live `.db` file directly
+
+The hub runs SQLite in **WAL mode** (`journal_mode = WAL`). While `telemetry-server` is running, recent committed transactions live in the `-wal` sidecar file until a checkpoint merges them back into the main `.db` file. Copying `.db` directly while the server is running can produce an incomplete or corrupt backup.
+
+Instead, always create a consistent point-in-time snapshot first using `telemetry-server backup --out <snapshot-path>` (which executes SQLite `VACUUM INTO` inside the server), then back up that snapshot with `restic`.
+
+---
+
+## 1. Local Test on Windows (G15)
+
+### Install `restic` (`v0.20.0` for Windows x86_64)
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Programs\restic" | Out-Null
+curl.exe -sSL https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_windows_amd64.zip -o "$env:TEMP\restic.zip"
+Expand-Archive -Path "$env:TEMP\restic.zip" -DestinationPath "$env:LOCALAPPDATA\Programs\restic" -Force
+Rename-Item "$env:LOCALAPPDATA\Programs\restic\restic_0.20.0_windows_amd64.exe" "$env:LOCALAPPDATA\Programs\restic\restic.exe" -Force
+Remove-Item "$env:TEMP\restic.zip" -Force
+$env:PATH = "$env:LOCALAPPDATA\Programs\restic;$env:PATH"
+restic version
+```
+*(Add `%LOCALAPPDATA%\Programs\restic` to your User `Path` environment variable if you want `restic` available in future terminals.)*
+
+### Initialize a local test repository & back up a snapshot
+```powershell
+cd "C:\Nirmal\Personal Pro"
+New-Item -ItemType Directory -Force -Path ".\backup-staging", ".\restic-test-repo", ".\restore-test" | Out-Null
+
+# 1. Create a WAL-safe SQLite snapshot (note the printed event count!)
+cargo run -p telemetry-server -- --db-path .\telemetry-dev.db backup --out .\backup-staging\telemetry-snapshot.db --overwrite
+
+# 2. Initialize the local restic repo (prompts you to set a password — save it in your password manager!)
+restic -r .\restic-test-repo init
+
+# 3. Back up the snapshot
+restic -r .\restic-test-repo backup .\backup-staging\telemetry-snapshot.db
+restic -r .\restic-test-repo snapshots
+```
+
+### Restore into a fresh folder and verify integrity + counts
+```powershell
+# 1. Restore latest snapshot into .\restore-test
+restic -r .\restic-test-repo restore latest --target .\restore-test
+
+# 2. Find the restored snapshot file (restic preserves path structure under .\restore-test)
+$restored = Get-ChildItem .\restore-test -Recurse -Filter "telemetry-snapshot.db" | Select-Object -First 1 -ExpandProperty FullName
+
+# 3. Run PRAGMA integrity_check and check row counts on the restored file
+cargo run -p telemetry-server -- --db-path $restored verify
+
+# 4. Compare against the original live DB
+cargo run -p telemetry-server -- --db-path .\telemetry-dev.db verify
+```
+Both `verify` runs must show `integrity_check: ok` and identical `devices`, `raw_events`, and `events` counts.
+
+*(Clean up `.\backup-staging`, `.\restic-test-repo`, and `.\restore-test` when done testing—and remember to delete `.\telemetry-dev.db*` before collecting real production data.)*
+
+---
+
+## 2. Production on the Inspiron 3542 (External Drive)
+
+Once the server moves to the Inspiron (`/var/lib/telemetry-hub/telemetry.db`):
+1. Mount your external drive (e.g. `/mnt/backup/telemetry-restic`).
+2. Initialize the repo once: `restic -r /mnt/backup/telemetry-restic init`.
+3. Snapshot first, then back up:
+   ```bash
+   /opt/telemetry-hub/telemetry-server --db-path /var/lib/telemetry-hub/telemetry.db backup --out /var/lib/telemetry-hub/backup-snapshot.db --overwrite
+   restic -r /mnt/backup/telemetry-restic backup /var/lib/telemetry-hub/backup-snapshot.db
+   ```
+4. Periodically test a restore to `/tmp/restore-test` and run:
+   ```bash
+   /opt/telemetry-hub/telemetry-server --db-path /tmp/restore-test/.../backup-snapshot.db verify
+   ```

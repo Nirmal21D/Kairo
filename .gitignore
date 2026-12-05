@@ -7,3 +7,6 @@
 *.sqlite3
 .env
 *.log
+backup-staging/
+restic-test-repo/
+restore-test/
