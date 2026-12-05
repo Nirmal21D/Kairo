@@ -49,7 +49,7 @@ async fn hello_world() -> Html<String> {
 <body>
   <main>
     <h1>{PROJECT_NAME}</h1>
-    <p>Hello from the Inspiron over Tailscale! Phase 0 is alive.</p>
+    <p>Hello over Tailscale! Phase 0 is alive.</p>
   </main>
 </body>
 </html>"
