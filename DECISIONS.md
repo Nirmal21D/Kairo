@@ -1,0 +1,34 @@
+# Project Decisions (Living Source of Truth)
+
+This file replaces the static planning PDFs as the living record of architectural and operational decisions.
+
+## Confirmed Environment & Devices
+- **Server host (target):** Dell Inspiron 3542 running Omarchy (Arch Linux + Hyprland), `systemd` service, full-disk encryption (LUKS) verified before production data.
+- **Development host:** G15 laptop running Windows 11 (`x86_64-pc-windows-msvc` + `cargo-zigbuild` to cross-compile `x86_64-unknown-linux-musl` for the Inspiron).
+- **Phone:** Android (Samsung Galaxy A33 5G).
+- **Host migration rule:** Build and test Phases 0–2 on the G15, then migrate `telemetry-server` to the Inspiron **before** starting Phase 3.
+
+## Confirmed Architecture & Data Model
+- **Language & stack:** Rust Cargo workspace (`telemetry-core`, `telemetry-server`, `telemetry-agent`), `axum` on `tokio`, SQLite in WAL mode via `sqlx`, `reqwest` (`rustls`), `maud` + locally vendored `htmx`.
+- **Networking:** Tailscale only; server binds to `TELEMETRY_BIND` (Tailscale IP in production, loopback by default—never `0.0.0.0`).
+- **Event store & deduplication:**
+  - Separate `raw_events` (1 row per uploaded event or pulled item) and `events` (normalized timeline facts).
+  - Millisecond Unix timestamps (`*_utc_ms`) across all tables, paired with `tz_offset_secs`.
+  - Pushed dedup key: `(device_id, epoch, seq)` so reinstalled agents with a fresh `epoch` do not collide on `seq = 1`.
+  - Pulled dedup key: `(source, external_id)`.
+  - Lifecycle vocabulary in `events` (`kind = 'device_lifecycle'`): `boot`, `shutdown`, `suspend`, `resume`, `agent_start`, `agent_stop`.
+  - `coverage` is a derived cache rebuildable from `events`.
+- **Device tokens:** Random 256-bit `pth_...` bearer tokens printed once to stdout via `clap` CLI (`device add/list/revoke`) and stored only as SHA-256 hashes.
+- **Backups:** Always snapshot live WAL SQLite via `telemetry-server backup --out <path>` (`VACUUM INTO`), encrypt/store with `restic`, and test restores with `telemetry-server verify`.
+- **Music connector (Phase 2):** ListenBrainz (`LISTENBRAINZ_USER`, optional `LISTENBRAINZ_TOKEN` via env only), configurable `LISTENBRAINZ_API_URL`, configurable default `tz_offset_secs` (`19800` IST), paginated backward catch-up with 24-hour overlap, `GET /v1/connectors` health visibility.
+
+## Confirmed Phase 3+ Operational Decisions
+- **Inspiron agent:** Inspiron 3542 does **not** run the laptop agent for now (G15 only; can be added later without schema changes).
+- **Retention policy:** Keep raw high-frequency laptop samples (e.g., 5-second CPU/process readings) for **30 days**; keep hourly/daily rollups and low-volume events (app sessions, listens, lifecycle events) indefinitely. **Do not enable any deletion job until the rollup job is built and tested.**
+- **Windows laptop agent execution (Phase 3):** Run via **Windows Task Scheduler (`At log on` in the user session)** compiled with `#![windows_subsystem = "windows"]` (not a Session 0 Windows Service, so active foreground app and idle time are readable with no console window). Disable Task Scheduler's default "stop on battery" and "3-day execution limit" settings, enable "restart on failure", and write agent logs to a file. (Expected limitation: only collects while logged into Windows.)
+
+## Open Decisions
+- **Phase 4 phone collector:** Custom Kotlin collector (`UsageStatsManager` + `WorkManager`) vs. ActivityWatch Android importer first (decide before Phase 4).
+- **Phase 5 dashboard direction:** Keep server-rendered **Maud + htmx** (current hard constraint) vs. relaxing that constraint to build a static React frontend over the JSON API (decide before Phase 5).
+- **Phase 5 doomscroll tracker:** Which apps count as doomscrolling and the session-length threshold.
+- **Phase 7+ steps & sleep:** Fitness band / Health Connect source.
