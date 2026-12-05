@@ -3,9 +3,13 @@
 *.db
 *.db-shm
 *.db-wal
+*-wal
+*-shm
 *.sqlite
 *.sqlite3
+verify*
 .env
+.env.*
 *.log
 backup-staging/
 restic-test-repo/
