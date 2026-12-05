@@ -12,6 +12,7 @@ Ideas and future phases intentionally deferred out of Phase 0 and Phase 1 so the
 ## Security, Privacy & Operations (Revisit Before Phase 3+)
 - Raw-event retention policy for high-frequency laptop samples (e.g., keep raw JSON samples for 30 days and keep rollups indefinitely; decide before Phase 3)
 - Per-kind `metadata` schema/field allow-list validation so window titles or disallowed fields can never be stored accidentally
+- Move the clock-skew `future_timestamp` flag out of `events.metadata` into its own column before Phase 3's metadata allow-list lands
 - Dashboard authentication (revisit if the Tailscale tailnet is ever shared beyond your own devices)
 
 ## Future Views & Capabilities
