@@ -56,6 +56,7 @@ struct RawEventRow {
     tz_offset_secs: i32,
     value: Option<f64>,
     metadata: String,
+    clock_skew_flagged: i64,
     created_at_utc_ms: i64,
 }
 
@@ -75,6 +76,7 @@ pub struct EventView {
     pub tz_offset_secs: i32,
     pub value: Option<f64>,
     pub metadata: Value,
+    pub clock_skew_flagged: bool,
     pub created_at_utc_ms: i64,
 }
 
@@ -96,6 +98,7 @@ impl From<RawEventRow> for EventView {
             tz_offset_secs: row.tz_offset_secs,
             value: row.value,
             metadata,
+            clock_skew_flagged: row.clock_skew_flagged != 0,
             created_at_utc_ms: row.created_at_utc_ms,
         }
     }
@@ -184,7 +187,7 @@ pub async fn list_events(
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
         "SELECT e.id, e.device_id, d.name AS device_name, e.epoch, e.seq,
                 e.source, e.kind, e.external_id, e.start_utc_ms, e.end_utc_ms,
-                e.tz_offset_secs, e.value, e.metadata, e.created_at_utc_ms
+                e.tz_offset_secs, e.value, e.metadata, e.clock_skew_flagged, e.created_at_utc_ms
          FROM events e
          LEFT JOIN devices d ON d.id = e.device_id
          WHERE 1 = 1",

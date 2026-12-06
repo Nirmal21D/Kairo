@@ -5,6 +5,7 @@ mod devices;
 mod ingest;
 mod listenbrainz;
 mod queries;
+mod rollups;
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -59,6 +60,8 @@ enum Command {
     },
     /// Verify a SQLite database or restored snapshot (PRAGMA integrity_check + row counts).
     Verify,
+    /// Rebuild hourly and daily rollups from existing events (non-destructive).
+    Rollups,
 }
 
 #[derive(Subcommand)]
@@ -133,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             handle_device_cli(&pool, action).await?;
         }
         Some(Command::Backup { out, overwrite }) => {
-            let pool = db::open_pool(&cli.db_path).await?;
+            let pool = db::open_existing_pool_no_migrate(&cli.db_path).await?;
             db::backup_database(&pool, &out, overwrite).await?;
             let summary = db::verify_database(&out).await?;
             println!(
@@ -159,6 +162,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if summary.integrity_check != "ok" {
                 return Err(format!("SQLite integrity check failed: {}", summary.integrity_check).into());
             }
+        }
+        Some(Command::Rollups) => {
+            let pool = db::open_pool(&cli.db_path).await?;
+            let rows = rollups::rebuild_rollups(&pool).await?;
+            println!("Rebuilt {rows} rollup rows in event_rollups (events untouched).");
         }
     }
 

@@ -5,7 +5,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use serde_json::Value;
 use sqlx::SqlitePool;
 use telemetry_core::{
     FUTURE_SKEW_THRESHOLD_MS, IngestBatchRequest, IngestBatchResponse, MAX_BATCH_EVENTS,
@@ -114,7 +113,6 @@ pub async fn handle_ingest(
             continue;
         }
 
-        let mut normalized_meta = event.metadata.clone();
         let is_future_skewed = event.start_utc_ms > received_at + FUTURE_SKEW_THRESHOLD_MS
             || event.end_utc_ms > received_at + FUTURE_SKEW_THRESHOLD_MS;
 
@@ -129,24 +127,19 @@ pub async fn handle_ingest(
                 received_at_utc_ms = received_at,
                 "flagging event with far-future timestamp"
             );
-            let flags = normalized_meta
-                .entry("_flags".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(arr) = flags {
-                arr.push(Value::String("future_timestamp".to_owned()));
-            }
         }
 
-        let meta_json = serde_json::to_string(&normalized_meta)
+        let meta_json = serde_json::to_string(&event.metadata)
             .map_err(|e| IngestError::Internal(format!("failed to serialize metadata: {e}")))?;
         let event_id = Ulid::new().to_string();
 
         sqlx::query(
             "INSERT INTO events (
                 id, raw_event_id, device_id, epoch, seq, source, kind,
-                start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms
+                start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata,
+                clock_skew_flagged, created_at_utc_ms
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
         )
         .bind(&event_id)
         .bind(&raw_id)
@@ -160,6 +153,7 @@ pub async fn handle_ingest(
         .bind(event.tz_offset_secs)
         .bind(event.value)
         .bind(&meta_json)
+        .bind(i64::from(is_future_skewed))
         .bind(received_at)
         .execute(&mut *tx)
         .await
@@ -461,13 +455,14 @@ mod tests {
         assert_eq!(ack.accepted, 1);
         assert_eq!(ack.flagged_future_timestamps, 1);
 
-        let (meta_str, raw_payload): (String, String) =
-            sqlx::query_as("SELECT e.metadata, r.payload FROM events e JOIN raw_events r ON r.id = e.raw_event_id;")
+        let (skew_flag, meta_str, raw_payload): (i64, String, String) =
+            sqlx::query_as("SELECT e.clock_skew_flagged, e.metadata, r.payload FROM events e JOIN raw_events r ON r.id = e.raw_event_id;")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let meta: Value = serde_json::from_str(&meta_str).unwrap();
-        assert_eq!(meta["_flags"][0], "future_timestamp");
+        assert_eq!(skew_flag, 1);
+        let meta: serde_json::Value = serde_json::from_str(&meta_str).unwrap();
+        assert!(meta.get("_flags").is_none());
         assert!(!raw_payload.contains("future_timestamp"));
 
         // Atomicity: one valid event + one invalid event -> 400 and zero new rows.
@@ -480,6 +475,25 @@ mod tests {
         .unwrap();
         let (status, _) = post_ingest(&app, Some(&dev.plaintext_token), atomic_fail).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Allow-list enforcement: window_title in app_focus rejected BEFORE writing raw_events.
+        let mut disallowed_event = sample_event(4, now - 500);
+        disallowed_event
+            .metadata
+            .insert("window_title".to_owned(), json!("Private Document"));
+        let disallowed_batch = serde_json::to_vec(&IngestBatchRequest {
+            epoch: "ep-1".to_owned(),
+            events: vec![disallowed_event],
+        })
+        .unwrap();
+        let (status, _) = post_ingest(&app, Some(&dev.plaintext_token), disallowed_batch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (raw_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM raw_events;")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(raw_count, 1);
 
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events;")
             .fetch_one(&pool)

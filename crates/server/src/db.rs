@@ -40,6 +40,30 @@ pub async fn open_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
+/// Opens an existing SQLite database in WAL mode without creating or running migrations.
+/// Used by `backup` so taking a snapshot never alters the source DB's schema.
+pub async fn open_existing_pool_no_migrate(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    if !db_path.exists() {
+        return Err(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("database file not found: {}", db_path.display()),
+        )));
+    }
+
+    let db_url = format!("sqlite://{}", db_path.display());
+    let options = SqliteConnectOptions::from_str(&db_url)?
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+
+    SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+}
+
 /// Opens an existing SQLite file in strict read-only mode without creating or migrating it.
 pub async fn open_readonly_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
     if !db_path.exists() {
@@ -201,6 +225,7 @@ mod tests {
                 "connector_state",
                 "coverage",
                 "devices",
+                "event_rollups",
                 "events",
                 "raw_events"
             ]
@@ -326,6 +351,83 @@ mod tests {
 
         pool.close().await;
         let _ = std::fs::remove_file(&snap_path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn migration_0002_is_non_destructive_and_migrates_legacy_clock_skew_flags() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_mig0002_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let db_url = format!("sqlite://{}", path.display());
+        let opts = SqliteConnectOptions::from_str(&db_url)
+            .unwrap()
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let raw_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        // Apply ONLY 0001_initial.sql manually, then insert legacy rows (one with _flags, one normal).
+        let sql_0001 = include_str!("../migrations/0001_initial.sql");
+        sqlx::raw_sql(sql_0001).execute(&raw_pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO raw_events (id, source, external_id, received_at_utc_ms, payload) VALUES
+             ('r1', 'listenbrainz', '100:m1', 1000, '{\"listened_at\":100}'),
+             ('r2', 'listenbrainz', '200:m2', 1000, '{\"listened_at\":200}');",
+        )
+        .execute(&raw_pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO events (id, raw_event_id, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, metadata, created_at_utc_ms) VALUES
+             ('e1', 'r1', 'listenbrainz', 'listen', '100:m1', 100000, 100000, 19800, '{\"track_name\":\"A\",\"_flags\":[\"future_timestamp\"]}', 1000),
+             ('e2', 'r2', 'listenbrainz', 'listen', '200:m2', 200000, 200000, 19800, '{\"track_name\":\"B\"}', 1000);",
+        )
+        .execute(&raw_pool)
+        .await
+        .unwrap();
+
+        // Now apply 0002_clock_skew_and_rollups.sql on top of the populated 0001 DB.
+        let sql_0002 = include_str!("../migrations/0002_clock_skew_and_rollups.sql");
+        sqlx::raw_sql(sql_0002).execute(&raw_pool).await.unwrap();
+
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events;")
+            .fetch_one(&raw_pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let (e1_flag, e1_meta): (i64, String) =
+            sqlx::query_as("SELECT clock_skew_flagged, metadata FROM events WHERE id = 'e1';")
+                .fetch_one(&raw_pool)
+                .await
+                .unwrap();
+        assert_eq!(e1_flag, 1);
+        assert!(!e1_meta.contains("_flags"));
+        assert!(e1_meta.contains("\"track_name\":\"A\""));
+
+        let (e2_flag,): (i64,) =
+            sqlx::query_as("SELECT clock_skew_flagged FROM events WHERE id = 'e2';")
+                .fetch_one(&raw_pool)
+                .await
+                .unwrap();
+        assert_eq!(e2_flag, 0);
+
+        raw_pool.close().await;
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));

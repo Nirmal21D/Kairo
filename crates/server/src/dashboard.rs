@@ -215,7 +215,7 @@ fn render_music_summary(summary: &MusicSummary, connectors: &[ConnectorView]) ->
 fn render_event_card(ev: &EventView) -> Markup {
     let local_time = format_local_time(ev.start_utc_ms, ev.tz_offset_secs);
     let duration_ms = ev.end_utc_ms.saturating_sub(ev.start_utc_ms);
-    let has_skew = has_future_flag(&ev.metadata);
+    let has_skew = ev.clock_skew_flagged;
     let meta_pretty = serde_json::to_string_pretty(&ev.metadata).unwrap_or_else(|_| "{}".to_owned());
     let listen_label = if ev.kind == "listen" {
         let track = ev.metadata.get("track_name").and_then(Value::as_str);
@@ -267,13 +267,6 @@ fn render_event_card(ev: &EventView) -> Markup {
             }
         }
     }
-}
-
-fn has_future_flag(metadata: &Value) -> bool {
-    metadata
-        .get("_flags")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("future_timestamp")))
 }
 
 fn format_local_time(utc_ms: i64, tz_offset_secs: i32) -> String {
