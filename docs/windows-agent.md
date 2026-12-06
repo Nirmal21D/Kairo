@@ -93,6 +93,7 @@ Set-Content -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-token" -Value $t
 Remove-Variable tokSec, tok
 icacls "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-token" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
 ```
+*(To rotate a leaked token or re-activate a revoked device later while keeping its ID and event history, run `device rotate g15-windows` instead of `device revoke` + `device add`.)*
 
 ---
 

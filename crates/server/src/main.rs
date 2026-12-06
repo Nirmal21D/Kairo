@@ -104,6 +104,8 @@ enum DeviceAction {
     List,
     /// Revoke an active device token by device ID or name.
     Revoke { target: String },
+    /// Issue a fresh bearer token for an existing device (active or revoked), invalidating the old one.
+    Rotate { target: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -339,6 +341,22 @@ async fn handle_device_cli(
             } else {
                 println!("No active device matched '{target}'.");
             }
+        }
+        DeviceAction::Rotate { target } => {
+            let Some(rotated) = devices::rotate_device_token(pool, &target).await? else {
+                return Err(format!("no device matched '{target}'").into());
+            };
+            println!("Device token rotated:");
+            println!("  id:     {}", rotated.id);
+            println!("  name:   {}", rotated.name);
+            println!("  kind:   {}", rotated.kind);
+            println!("  prefix: {}", rotated.token_prefix);
+            if rotated.was_revoked {
+                println!("  status: re-activated (previous revocation cleared)");
+            }
+            println!();
+            println!("New bearer token (shown ONCE - update device config now; never logged):");
+            println!("  {}", rotated.plaintext_token);
         }
     }
     Ok(())
