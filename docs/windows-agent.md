@@ -1,14 +1,16 @@
 # Windows Server & Laptop Agent Setup (`telemetry-server` + `telemetry-agent`)
 
-This guide installs release builds of both `telemetry-server` and `telemetry-agent` into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, stores secrets in user-restricted files outside the git repository, and registers both Windows Task Scheduler tasks (`At log on`, normal privileges).
+This guide installs release builds of both `telemetry-server` and `telemetry-agent` into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, configures a Tailscale-only Windows Firewall rule, stores secrets in user-restricted files outside the git repository, and registers both Windows Task Scheduler tasks (`At log on`, normal privileges).
 
 > [!NOTE]
 > Running `At log on` with `-LogonType Interactive` ("Run only when user is logged on") lets the agent read your foreground executable and idle time without Session 0 isolation, while keeping both tasks running with normal user privileges.
 
+> [!IMPORTANT]
+> The new `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry.db` starts empty, and the ListenBrainz connector will automatically re-backfill your full listening history on first run. **No migration of `telemetry-dev.db` is needed** (you can delete `.\telemetry-dev.db*` and `.\telemetry-agent-trial.db*` once you're happy with the clean setup).
+
 ---
 
 ## 1. Clean Up Trial Artifacts First
-If you ran the Phase 3 trial against `telemetry-agent-trial.db`, clean up the test data and revoke the trial token first:
 ```powershell
 cd "C:\Nirmal\Personal Pro"
 .\target\debug\telemetry-server.exe --db-path .\telemetry-agent-trial.db device revoke g15-agent-test
@@ -18,7 +20,23 @@ Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTele
 
 ---
 
-## 2. Install Release Binaries into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`
+## 2. Windows Firewall Rule (Run in an **Administrator** PowerShell)
+Allow inbound TCP `8080` **only** from Tailscale's CGNAT range (`100.64.0.0/10`) across any network profile:
+```powershell
+New-NetFirewallRule `
+    -DisplayName "Personal Telemetry Hub (Tailscale 8080)" `
+    -Direction Inbound `
+    -Protocol TCP `
+    -LocalPort 8080 `
+    -RemoteAddress 100.64.0.0/10 `
+    -Profile Any `
+    -Action Allow
+```
+
+---
+
+## 3. Install Release Binaries into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`
+Run in a normal PowerShell window:
 ```powershell
 cd "C:\Nirmal\Personal Pro"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -32,17 +50,16 @@ Copy-Item ".\target\release\telemetry-agent.exe"  "$binDir\telemetry-agent.exe" 
 
 ---
 
-## 3. Create Restricted `server.env` and `agent-token` (Outside the Repo)
+## 4. Create Restricted `server.env` and `agent-token` (Outside the Repo)
 
 ### A. Server config file (`%LOCALAPPDATA%\PersonalTelemetryHub\server.env`)
-Back up your existing `.\telemetry-dev.db` first if needed, move/place your real DB in `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry.db` (or keep your chosen path), and create `server.env` (never in git, never inside task arguments):
+The new `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry.db` starts empty and ListenBrainz will re-backfill automatically (no migration of `telemetry-dev.db` needed):
 ```powershell
 $dataDir = "$env:LOCALAPPDATA\PersonalTelemetryHub"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
 $tsIp = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4).Trim()
-$lbUser = "Nirmal21"
-$lbContact = Read-Host "Enter real contact email or private/public URL for User-Agent"
+$lbContact = Read-Host "Enter real contact email or repo URL for ListenBrainz User-Agent"
 $lbSec = Read-Host "Paste ListenBrainz token" -AsSecureString
 $lbToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
     [Runtime.InteropServices.Marshal]::SecureStringToBSTR($lbSec)
@@ -52,7 +69,7 @@ $lbToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
 TELEMETRY_DB_PATH=$dataDir\telemetry.db
 TELEMETRY_BIND=${tsIp}:8080
 TELEMETRY_SERVER_LOG=$dataDir\telemetry-server.log
-LISTENBRAINZ_USER=$lbUser
+LISTENBRAINZ_USER=Nirmal21
 LISTENBRAINZ_TOKEN=$lbToken
 LISTENBRAINZ_CONTACT=$lbContact
 "@ | Set-Content -Path "$dataDir\server.env" -Encoding UTF8
@@ -60,7 +77,7 @@ LISTENBRAINZ_CONTACT=$lbContact
 Remove-Variable lbSec, lbToken
 icacls "$dataDir\server.env" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
 ```
-*(When the server starts before Tailscale finishes initializing after a reboot, `telemetry-server` automatically retries binding `TELEMETRY_BIND` every 3 seconds until the Tailscale interface comes up.)*
+*(If the server starts before Tailscale finishes initializing after a reboot, `telemetry-server` retries binding `TELEMETRY_BIND` every 3 seconds until the Tailscale IP is ready.)*
 
 ### B. Register your real G15 device and store its token privately
 ```powershell
@@ -79,7 +96,7 @@ icacls "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-token" /inheritance:r /gran
 
 ---
 
-## 4. Register Both Scheduled Tasks (Review Before Running)
+## 5. Register Both Scheduled Tasks (Review Before Running)
 
 ### A. Server Task (`PersonalTelemetryHubServer`)
 ```powershell
@@ -108,7 +125,8 @@ Register-ScheduledTask `
     -Trigger $serverTrigger `
     -Principal $serverPrincipal `
     -Settings $serverSettings `
-    -Description "Personal Telemetry Hub server (reads server.env, retries Tailscale bind)"
+    -Description "Personal Telemetry Hub server (reads server.env, retries Tailscale bind)" `
+    -Force
 ```
 
 ### B. Agent Task (`PersonalTelemetryHubAgent` — only when logged on)
@@ -139,22 +157,47 @@ Register-ScheduledTask `
     -Trigger $agentTrigger `
     -Principal $agentPrincipal `
     -Settings $agentSettings `
-    -Description "Personal Telemetry Hub G15 background collector"
+    -Description "Personal Telemetry Hub G15 background collector" `
+    -Force
 ```
 
 ---
 
-## 5. Updating Installed Binaries Later
-Whenever you pull or build new changes, run [update-windows.ps1](file:///c:/Nirmal/Personal%20Pro/scripts/update-windows.ps1):
+## 6. Updating & Managing Both Tasks
+
+### Update installed binaries safely ([scripts/update-windows.ps1](file:///c:/Nirmal/Personal%20Pro/scripts/update-windows.ps1))
 ```powershell
 cd "C:\Nirmal\Personal Pro"
 .\scripts\update-windows.ps1
 ```
-It builds release binaries for both crates, stops both scheduled tasks, waits for `telemetry-agent` and `telemetry-server` to exit, copies the new `.exe` files into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, and starts both tasks again.
+Builds release binaries for both crates, signals `agent.stop` (waiting up to 8s for `telemetry-agent` to flush `agent_stop` while the server is still up) then `server.stop` (falling back to `Stop-ScheduledTask` / `Stop-Process` only if needed), copies the `.exe`s into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, and restarts both tasks.
+
+### Start, Stop, Disable, or Unregister Tasks
+```powershell
+# Start both tasks now
+Start-ScheduledTask -TaskName "PersonalTelemetryHubServer"
+Start-ScheduledTask -TaskName "PersonalTelemetryHubAgent"
+
+# Stop gracefully first via stop-files (recommended over Stop-ScheduledTask)
+New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\agent.stop"  -Force | Out-Null
+New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\server.stop" -Force | Out-Null
+
+# Force-stop immediately if needed
+Stop-ScheduledTask -TaskName "PersonalTelemetryHubAgent"
+Stop-ScheduledTask -TaskName "PersonalTelemetryHubServer"
+
+# Disable (keep definition, stop auto-start at logon)
+Disable-ScheduledTask -TaskName "PersonalTelemetryHubAgent"
+Disable-ScheduledTask -TaskName "PersonalTelemetryHubServer"
+
+# Unregister (remove completely, e.g. when migrating to the Inspiron)
+Unregister-ScheduledTask -TaskName "PersonalTelemetryHubAgent"  -Confirm:$false
+Unregister-ScheduledTask -TaskName "PersonalTelemetryHubServer" -Confirm:$false
+```
 
 ---
 
-## 6. Inspecting Logs
+## 7. Inspecting Logs
 - Server log: `Get-Content "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry-server.log" -Wait -Tail 30`
 - Agent log:  `Get-Content "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry-agent.log" -Wait -Tail 30`
 - Local buffer DB: `%LOCALAPPDATA%\PersonalTelemetryHub\agent-buffer.db` (includes `quarantine` table).
