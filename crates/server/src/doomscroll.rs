@@ -13,16 +13,17 @@ use crate::devices;
 pub const DEFAULT_DOOMSCROLL_THRESHOLD_MINS: i64 = 20;
 pub const DOOMSCROLL_BRIDGE_GAP_MS: i64 = 60_000;
 
-/// Editable starter list of short-form / infinite-feed Android packages.
+/// Default active infinite-feed Android packages (Instagram, Reddit, X, Facebook).
+/// YouTube (`com.google.android.youtube`) is intentionally optional / off by default.
 pub const DEFAULT_FEED_PACKAGES: &[&str] = &[
-    "com.google.android.youtube",
     "com.instagram.android",
-    "com.zhiliaoapp.musically",
-    "com.ss.android.ugc.trill",
     "com.reddit.frontpage",
     "com.twitter.android",
     "com.facebook.katana",
 ];
+
+/// Optional feed packages (off by default; add via dashboard/CLI when desired).
+pub const OPTIONAL_FEED_PACKAGES: &[&str] = &["com.google.android.youtube"];
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct DoomscrollQuery {
@@ -417,7 +418,7 @@ mod tests {
             .unwrap();
 
         let t0 = 1_796_083_200_000i64;
-        // 1. Short 10m YouTube check -> below 20m default threshold
+        // 1. Long 25m YouTube check -> off by default so NOT flagged under defaults
         insert_screen(
             &pool,
             "r1",
@@ -425,13 +426,13 @@ mod tests {
             &phone.id,
             1,
             t0,
-            t0 + 10 * 60_000,
+            t0 + 25 * 60_000,
             "com.google.android.youtube",
         )
         .await;
 
-        // 2. Non-feed work app (Obsidian / Termux) for 30m
-        let t_work = t0 + 15 * 60_000;
+        // 2. Non-feed work app (Termux) for 30m
+        let t_work = t0 + 30 * 60_000;
         insert_screen(
             &pool,
             "r2",
@@ -444,8 +445,8 @@ mod tests {
         )
         .await;
 
-        // 3. Long stretch: 12m YouTube + 10s switch + 11m Reddit = 23m total >= 20m threshold
-        let t_doom = t0 + 60 * 60_000;
+        // 3. Long stretch: 12m Instagram + 10s switch + 11m Reddit = 23m total >= 20m threshold
+        let t_doom = t0 + 70 * 60_000;
         insert_screen(
             &pool,
             "r3",
@@ -454,7 +455,7 @@ mod tests {
             3,
             t_doom,
             t_doom + 12 * 60_000,
-            "com.google.android.youtube",
+            "com.instagram.android",
         )
         .await;
         insert_screen(
