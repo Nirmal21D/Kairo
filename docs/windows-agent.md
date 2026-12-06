@@ -172,16 +172,21 @@ cd "C:\Nirmal\Personal Pro"
 ```
 Builds release binaries for both crates, signals `agent.stop` (waiting up to 8s for `telemetry-agent` to flush `agent_stop` while the server is still up) then `server.stop` (falling back to `Stop-ScheduledTask` / `Stop-Process` only if needed), copies the `.exe`s into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, and restarts both tasks.
 
-### Start, Stop, Disable, or Unregister Tasks
+### Start Both Tasks
 ```powershell
-# Start both tasks now
 Start-ScheduledTask -TaskName "PersonalTelemetryHubServer"
 Start-ScheduledTask -TaskName "PersonalTelemetryHubAgent"
+```
 
-# Stop gracefully first via stop-files (recommended over Stop-ScheduledTask)
+### Stop Both Tasks Gracefully
+```powershell
 New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\agent.stop"  -Force | Out-Null
 New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\server.stop" -Force | Out-Null
+```
 
+### Force-Stop, Disable, or Unregister (Only When Intended)
+> Do **not** run these alongside Start above — `Unregister-ScheduledTask` removes the tasks.
+```powershell
 # Force-stop immediately if needed
 Stop-ScheduledTask -TaskName "PersonalTelemetryHubAgent"
 Stop-ScheduledTask -TaskName "PersonalTelemetryHubServer"

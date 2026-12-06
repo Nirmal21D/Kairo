@@ -505,23 +505,56 @@ async fn run_server(
     let app = build_router(pool);
     tracing::info!(%addr, "listening");
 
-    let mut serve_shutdown_rx = shutdown_rx.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            while !*serve_shutdown_rx.borrow() {
-                if serve_shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await?;
+    serve_until_shutdown(listener, app, shutdown_rx.clone(), Duration::from_secs(2)).await?;
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = poller_handle {
-        let _ = handle.await;
+        if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
+            tracing::warn!("ListenBrainz poller did not stop within 2s; exiting anyway");
+        }
     }
 
+    tracing::info!("server stopped");
     Ok(())
+}
+
+async fn wait_for_shutdown_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn serve_until_shutdown(
+    listener: TcpListener,
+    app: axum::Router,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    grace_period: Duration,
+) -> std::io::Result<()> {
+    let mut serve_shutdown_rx = shutdown_rx.clone();
+    let serve_fut = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            wait_for_shutdown_flag(&mut serve_shutdown_rx).await;
+        }),
+    );
+    tokio::pin!(serve_fut);
+
+    tokio::select! {
+        res = &mut serve_fut => return res,
+        _ = wait_for_shutdown_flag(&mut shutdown_rx) => {}
+    }
+
+    match tokio::time::timeout(grace_period, &mut serve_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!(
+                grace_ms = grace_period.as_millis() as u64,
+                "HTTP graceful shutdown timed out with open keep-alive sockets; closing server"
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn health() -> &'static str {
@@ -624,5 +657,50 @@ mod tests {
             .await
             .expect("server shutdown_signal should complete promptly on stop file");
         assert!(!stop_path.exists());
+    }
+
+    #[tokio::test]
+    async fn serve_until_shutdown_exits_promptly_even_with_idle_keepalive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let db_path = std::env::temp_dir().join(format!(
+            "telemetry_server_keepalive_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&db_path).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+
+        let server_task = tokio::spawn(serve_until_shutdown(
+            listener,
+            build_router(pool.clone()),
+            rx,
+            Duration::from_millis(150),
+        ));
+
+        // Open an HTTP/1.1 keep-alive connection and leave the socket open.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("200 OK"));
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server should not hang indefinitely on idle keep-alive socket")
+            .unwrap()
+            .unwrap();
+
+        drop(client);
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
     }
 }
