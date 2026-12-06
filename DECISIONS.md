@@ -6,7 +6,7 @@ This file replaces the static planning PDFs as the living record of architectura
 - **Server host (target):** Dell Inspiron 3542 running Omarchy (Arch Linux + Hyprland), `systemd` service, full-disk encryption (LUKS) verified before production data.
 - **Development host:** G15 laptop running Windows 11 (`x86_64-pc-windows-msvc` + `cargo-zigbuild` to cross-compile `x86_64-unknown-linux-musl` for the Inspiron).
 - **Phone:** Android (Samsung Galaxy A33 5G).
-- **Host migration rule:** Build and test Phases 0–2 on the G15, then migrate `telemetry-server` to the Inspiron **before** starting Phase 3.
+- **Host migration rule:** Keep building and testing on the **G15** until the hub is complete and working properly, then migrate `telemetry-server` to the **Inspiron 3542** (LUKS check + external-drive `restic` backups first).
 
 ## Confirmed Architecture & Data Model
 - **Language & stack:** Rust Cargo workspace (`telemetry-core`, `telemetry-server`, `telemetry-agent`), `axum` on `tokio`, SQLite in WAL mode via `sqlx`, `reqwest` (`rustls`), `maud` + locally vendored `htmx`.
