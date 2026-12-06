@@ -203,6 +203,32 @@ Unregister-ScheduledTask -TaskName "PersonalTelemetryHubServer" -Confirm:$false
 
 ---
 
+## 6B. Privacy Controls: Pause File & Ignored Apps List
+
+### Pause & Resume Collection Without Stopping the Agent
+While `%LOCALAPPDATA%\PersonalTelemetryHub\agent.pause` (or `--pause-file <path>`) exists, `telemetry-agent` closes any open session (`closed_reason: "pause"`), emits `agent_stop` (`reason: "paused"`), and stops sampling apps/CPU/processes until the file is deleted:
+```powershell
+# Pause all laptop collection immediately (coverage counts this as "agent not running")
+New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\agent.pause" -Force | Out-Null
+
+# Resume collection (emits agent_start with reason "resumed")
+Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTelemetryHub\agent.pause"
+```
+
+### Ignored Apps List (`"(private)"` or Omitted)
+Create `%LOCALAPPDATA%\PersonalTelemetryHub\ignore-apps.txt` (reloaded automatically on edit without restarting the task; lines starting with `#` are ignored):
+```text
+# Redact sensitive apps in app_focus and system_sample.top_processes
+KeePassXC.exe
+Bitwarden.exe
+```
+- **Default (`--ignore-mode private`):** stores ignored executables as `"(private)"` in both `app_focus` and `top_processes`, keeping active time tracked without naming the app.
+- **Complete omission (`--ignore-mode omit` or `TELEMETRY_IGNORE_MODE=omit`):** records no `app_focus` event for ignored apps and strips them from `top_processes`.
+- You can also pass comma-separated names via `--ignore-apps` (`TELEMETRY_IGNORE_APPS`).
+- Note: `slowdown` detection is automatically suppressed for **60 seconds** after a `resume` event so wake CPU spikes are not mislabeled as slowdowns.
+
+---
+
 ## 7. Inspecting Logs & Cleaning Up Old Trial Files
 Logs automatically rotate at **5 MB** (keeping **3** archives: `.log.1`–`.log.3`):
 - Server log: `Get-Content "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry-server.log" -Wait -Tail 30`

@@ -238,7 +238,14 @@ fn validate_metadata_allowlist(
                 })?;
                 if !matches!(
                     reason,
-                    "app_switch" | "idle" | "suspend" | "lock" | "shutdown" | "logoff" | "flush"
+                    "app_switch"
+                        | "idle"
+                        | "suspend"
+                        | "lock"
+                        | "shutdown"
+                        | "logoff"
+                        | "flush"
+                        | "pause"
                 ) {
                     return Err(format!(
                         "event seq {seq}: invalid closed_reason '{reason}'"

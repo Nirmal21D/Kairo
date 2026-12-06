@@ -55,16 +55,29 @@ pub struct SystemSnapshot {
     pub agent_ram_mb: f64,
 }
 
+/// How ignored applications should be handled by the collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnoreMode {
+    /// Replace ignored executable names with `"(private)"` so time stays visible without naming the app.
+    #[default]
+    Private,
+    /// Omit ignored apps entirely (no `app_focus` event recorded and stripped from `top_processes`).
+    Omit,
+}
+
 #[derive(Debug, Clone)]
 pub struct SamplerConfig {
     pub flush_interval_ms: i64,
     pub idle_threshold_ms: u64,
     pub system_sample_interval_ms: i64,
     pub sleep_jump_threshold_ms: i64,
+    pub post_resume_slowdown_grace_ms: i64,
     pub slowdown_cpu_pct: f64,
     pub slowdown_temp_c: f64,
     pub slowdown_ram_pct: f64,
     pub low_freq_proc_every_n: u32,
+    pub ignored_apps: Vec<String>,
+    pub ignore_mode: IgnoreMode,
 }
 
 impl Default for SamplerConfig {
@@ -74,10 +87,13 @@ impl Default for SamplerConfig {
             idle_threshold_ms: 120_000, // 2 minutes default
             system_sample_interval_ms: 15_000,
             sleep_jump_threshold_ms: 15_000,
+            post_resume_slowdown_grace_ms: 60_000, // 60s grace after resume to avoid wake CPU spikes
             slowdown_cpu_pct: 80.0,
             slowdown_temp_c: 85.0,
             slowdown_ram_pct: 95.0,
             low_freq_proc_every_n: 20, // ~5 minutes at 15s cadence
+            ignored_apps: Vec::new(),
+            ignore_mode: IgnoreMode::Private,
         }
     }
 }
@@ -157,6 +173,7 @@ pub struct ActivityTracker {
     normal_samples_since_procs: u32,
     suspended_at_ms: Option<i64>,
     suspended_ticks: u32,
+    suppress_slowdown_until_ms: Option<i64>,
     display_off: bool,
 }
 
@@ -170,8 +187,15 @@ impl ActivityTracker {
             normal_samples_since_procs: 0,
             suspended_at_ms: None,
             suspended_ticks: 0,
+            suppress_slowdown_until_ms: None,
             display_off: false,
         }
+    }
+
+    /// Updates the ignored application list and mode at runtime (e.g. when `ignore-apps.txt` reloads).
+    pub fn set_ignored_apps(&mut self, ignored_apps: Vec<String>, ignore_mode: IgnoreMode) {
+        self.cfg.ignored_apps = ignored_apps;
+        self.cfg.ignore_mode = ignore_mode;
     }
 
     /// Determines whether the OS booted/restarted since the previous run, immune to
@@ -274,6 +298,8 @@ impl ActivityTracker {
             } => {
                 // Windows may fire both APMRESUMEAUTOMATIC and APMRESUMESUSPEND; emit once per suspend.
                 self.suspended_ticks = 0;
+                self.suppress_slowdown_until_ms =
+                    Some(wall_ms.saturating_add(self.cfg.post_resume_slowdown_grace_ms));
                 if let Some(susp_ms) = self.suspended_at_ms.take() {
                     let gap_secs = wall_ms.saturating_sub(susp_ms) / 1000;
                     out.push(lifecycle_event(
@@ -339,6 +365,11 @@ impl ActivityTracker {
             }
             self.suspended_at_ms = None;
             self.suspended_ticks = 0;
+            self.suppress_slowdown_until_ms = Some(
+                input
+                    .now_wall_ms
+                    .saturating_add(self.cfg.post_resume_slowdown_grace_ms),
+            );
             let gap_secs = input.now_wall_ms.saturating_sub(susp_ms) / 1000;
             out.push(lifecycle_event(
                 LifecycleState::Resume,
@@ -362,6 +393,11 @@ impl ActivityTracker {
                     out.push(build_app_focus(&sess, prev_wall, "suspend"));
                 }
                 let gap_secs = wall_delta / 1000;
+                self.suppress_slowdown_until_ms = Some(
+                    input
+                        .now_wall_ms
+                        .saturating_add(self.cfg.post_resume_slowdown_grace_ms),
+                );
                 out.push(lifecycle_event(
                     LifecycleState::Suspend,
                     prev_wall,
@@ -381,6 +417,12 @@ impl ActivityTracker {
             }
         }
 
+        // Apply configured ignore list consistently to active_app and system top_processes.
+        let effective_app = input
+            .active_app
+            .as_deref()
+            .and_then(|name| filter_app_name(name, &self.cfg.ignored_apps, self.cfg.ignore_mode));
+
         // 2. Handle workstation lock, display-off, or idle threshold before updating active sessions.
         if input.is_locked {
             if let Some(sess) = self.open_session.take() {
@@ -393,7 +435,7 @@ impl ActivityTracker {
             }
         } else {
             // Active, unlocked user session.
-            match (self.open_session.as_mut(), input.active_app.as_deref()) {
+            match (self.open_session.as_mut(), effective_app.as_deref()) {
                 (Some(sess), Some(app)) if sess.app == app => {
                     if input.now_wall_ms.saturating_sub(sess.start_utc_ms)
                         >= self.cfg.flush_interval_ms
@@ -435,12 +477,19 @@ impl ActivityTracker {
         } else {
             0.0
         };
-        let is_slowdown = input.metrics.cpu_pct >= self.cfg.slowdown_cpu_pct
+        let raw_slowdown = input.metrics.cpu_pct >= self.cfg.slowdown_cpu_pct
             || input
                 .metrics
                 .temp_c
                 .is_some_and(|t| t >= self.cfg.slowdown_temp_c)
             || ram_pct >= self.cfg.slowdown_ram_pct;
+        let in_resume_grace = self
+            .suppress_slowdown_until_ms
+            .is_some_and(|until| input.now_wall_ms < until);
+        if !in_resume_grace {
+            self.suppress_slowdown_until_ms = None;
+        }
+        let is_slowdown = !in_resume_grace && raw_slowdown;
 
         let due = self
             .last_system_sample_ms
@@ -460,18 +509,60 @@ impl ActivityTracker {
                 }
             };
 
+            let sanitized_procs = sanitize_top_processes(
+                &input.metrics.top_processes,
+                &self.cfg.ignored_apps,
+                self.cfg.ignore_mode,
+            );
             out.push(build_system_sample(
                 input.now_wall_ms,
                 input.tz_offset_secs,
                 &input.metrics,
                 is_slowdown,
                 include_procs,
+                sanitized_procs.as_deref(),
             ));
             self.last_system_sample_ms = Some(input.now_wall_ms);
         }
 
         self.last_wall_ms = Some(input.now_wall_ms);
         out
+    }
+
+    /// Closes any open `app_focus` session when collection pauses (`agent.pause` created)
+    /// and emits `agent_stop` (`reason: "paused"`).
+    pub fn flush_pause(&mut self, now_wall_ms: i64, tz_offset_secs: i32) -> Vec<PendingEvent> {
+        let mut out = Vec::new();
+        if let Some(sess) = self.open_session.take() {
+            out.push(build_app_focus(&sess, now_wall_ms, "pause"));
+        }
+        self.last_wall_ms = None;
+        self.last_system_sample_ms = None;
+        self.suspended_at_ms = None;
+        self.suspended_ticks = 0;
+        out.push(lifecycle_event(
+            LifecycleState::AgentStop,
+            now_wall_ms,
+            tz_offset_secs,
+            Some("paused"),
+            None,
+            None,
+        ));
+        out
+    }
+
+    /// Resumes collection after `agent.pause` is removed and emits `agent_start` (`reason: "resumed"`).
+    pub fn resume_from_pause(&mut self, now_wall_ms: i64, tz_offset_secs: i32) -> PendingEvent {
+        self.last_wall_ms = Some(now_wall_ms);
+        self.last_system_sample_ms = None;
+        lifecycle_event(
+            LifecycleState::AgentStart,
+            now_wall_ms,
+            tz_offset_secs,
+            Some("resumed"),
+            Some(env!("CARGO_PKG_VERSION")),
+            None,
+        )
     }
 
     /// Closes any open `app_focus` session cleanly and returns final shutdown events.
@@ -513,12 +604,49 @@ fn build_app_focus(sess: &OpenSession, end_utc_ms: i64, closed_reason: &str) -> 
     }
 }
 
+fn filter_app_name(name: &str, ignored: &[String], mode: IgnoreMode) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if ignored.iter().any(|entry| entry.eq_ignore_ascii_case(trimmed)) {
+        match mode {
+            IgnoreMode::Private => Some("(private)".to_owned()),
+            IgnoreMode::Omit => None,
+        }
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn sanitize_top_processes(
+    procs: &[TopProcess],
+    ignored: &[String],
+    mode: IgnoreMode,
+) -> Option<Vec<TopProcess>> {
+    if ignored.is_empty() {
+        return None;
+    }
+    let out: Vec<TopProcess> = procs
+        .iter()
+        .filter_map(|p| {
+            filter_app_name(&p.name, ignored, mode).map(|name| TopProcess {
+                name,
+                cpu_pct: p.cpu_pct,
+                ram_mb: p.ram_mb,
+            })
+        })
+        .collect();
+    Some(out)
+}
+
 fn build_system_sample(
     now_wall_ms: i64,
     tz_offset_secs: i32,
     metrics: &SystemSnapshot,
     slowdown: bool,
     include_procs: bool,
+    procs_override: Option<&[TopProcess]>,
 ) -> PendingEvent {
     let mut metadata = Map::new();
     metadata.insert("cpu_pct".to_owned(), json!(round2(metrics.cpu_pct)));
@@ -539,9 +667,9 @@ fn build_system_sample(
     metadata.insert("agent_cpu_pct".to_owned(), json!(round2(metrics.agent_cpu_pct)));
     metadata.insert("agent_ram_mb".to_owned(), json!(round2(metrics.agent_ram_mb)));
 
-    if include_procs && !metrics.top_processes.is_empty() {
-        let procs: Vec<Value> = metrics
-            .top_processes
+    let top_procs = procs_override.unwrap_or(&metrics.top_processes);
+    if include_procs && !top_procs.is_empty() {
+        let procs: Vec<Value> = top_procs
             .iter()
             .take(telemetry_core::MAX_TOP_PROCESSES)
             .map(|p| {
@@ -987,5 +1115,168 @@ mod tests {
             metrics: base_metrics(20.0),
         });
         assert!(after_resume.iter().any(|e| e.kind == "system_sample"));
+    }
+
+    #[test]
+    fn suppresses_slowdown_for_60s_after_resume_then_re_enables() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        let _ = tracker.on_power_event(PowerEvent::Suspend {
+            wall_ms: 10_000,
+            tz_offset_secs: 19800,
+        });
+        let _ = tracker.on_power_event(PowerEvent::Resume {
+            wall_ms: 100_000,
+            tz_offset_secs: 19800,
+        });
+
+        let mut wake_spike = base_metrics(100.0);
+        wake_spike.top_processes = vec![TopProcess {
+            name: "System".to_owned(),
+            cpu_pct: 50.0,
+            ram_mb: 100.0,
+        }];
+
+        // +15s after resume (inside 60s grace window): CPU 100% still emits normal sample cleanly,
+        // but slowdown MUST be suppressed (`slowdown: false`, no premature 5s spam before 15s cadence).
+        let t_5s = tracker.on_tick(TickInput {
+            now_wall_ms: 105_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: wake_spike.clone(),
+        });
+        let samp_5s = t_5s.iter().find(|e| e.kind == "system_sample").unwrap();
+        assert_eq!(samp_5s.metadata["slowdown"], false);
+        assert_eq!(samp_5s.metadata["cpu_pct"], 100.0);
+
+        // +5s later (110s, inside 15s cadence): no extra slowdown sample emitted during grace!
+        let t_10s = tracker.on_tick(TickInput {
+            now_wall_ms: 110_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: wake_spike.clone(),
+        });
+        assert!(!t_10s.iter().any(|e| e.kind == "system_sample"));
+
+        // +60s after resume (160_000 >= 100_000 + 60_000): grace expired, real CPU slowdown triggers!
+        let t_60s = tracker.on_tick(TickInput {
+            now_wall_ms: 160_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 50_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: wake_spike,
+        });
+        let samp_60s = t_60s.iter().find(|e| e.kind == "system_sample").unwrap();
+        assert_eq!(samp_60s.metadata["slowdown"], true);
+        assert!(samp_60s.metadata.get("top_processes").is_some());
+    }
+
+    #[test]
+    fn ignore_list_redacts_or_omits_apps_and_pause_transitions_cleanly() {
+        // 1. IgnoreMode::Private stores ignored app and top_processes entries as "(private)"
+        let mut tracker = ActivityTracker::new(SamplerConfig {
+            ignored_apps: vec!["KeePassXC.exe".to_owned(), "secret.exe".to_owned()],
+            ignore_mode: IgnoreMode::Private,
+            ..SamplerConfig::default()
+        });
+
+        let mut hot = base_metrics(95.0);
+        hot.top_processes = vec![
+            TopProcess {
+                name: "keepassxc.exe".to_owned(),
+                cpu_pct: 12.0,
+                ram_mb: 60.0,
+            },
+            TopProcess {
+                name: "code.exe".to_owned(),
+                cpu_pct: 5.0,
+                ram_mb: 200.0,
+            },
+        ];
+
+        let t1 = tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("keepassxc.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: hot.clone(),
+        });
+        let procs = t1[0].metadata["top_processes"].as_array().unwrap();
+        assert_eq!(procs[0]["name"], "(private)");
+        assert_eq!(procs[1]["name"], "code.exe");
+
+        // Switching from ignored keepassxc.exe to secret.exe stays merged as "(private)".
+        let t2 = tracker.on_tick(TickInput {
+            now_wall_ms: 15_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("secret.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(10.0),
+        });
+        assert!(!t2.iter().any(|e| e.kind == "app_focus"));
+
+        // Pause closes open "(private)" app_focus cleanly with reason="pause" + agent_stop("paused")
+        let paused = tracker.flush_pause(25_000, 19800);
+        assert_eq!(paused.len(), 2);
+        assert_eq!(paused[0].kind, "app_focus");
+        assert_eq!(paused[0].metadata["app"], "(private)");
+        assert_eq!(paused[0].metadata["closed_reason"], "pause");
+        assert_eq!(paused[1].kind, "device_lifecycle");
+        assert_eq!(paused[1].metadata["state"], "agent_stop");
+        assert_eq!(paused[1].metadata["reason"], "paused");
+        for (idx, ev) in paused.iter().enumerate() {
+            assert!(ev.into_ingest_event(idx as i64 + 1).validate().is_ok());
+        }
+
+        // Resuming after a long pause emits agent_start("resumed") and no false clock_jump suspend!
+        let resumed = tracker.resume_from_pause(600_000, 19800);
+        assert_eq!(resumed.metadata["state"], "agent_start");
+        assert_eq!(resumed.metadata["reason"], "resumed");
+        assert!(resumed.into_ingest_event(1).validate().is_ok());
+
+        let post_resume = tracker.on_tick(TickInput {
+            now_wall_ms: 605_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(10.0),
+        });
+        assert!(!post_resume.iter().any(|e| e.kind == "device_lifecycle"));
+
+        // 2. IgnoreMode::Omit omits ignored app completely (neither "(private)" nor top_processes entry)
+        tracker.set_ignored_apps(vec!["KeePassXC.exe".to_owned()], IgnoreMode::Omit);
+        let omit_tick = tracker.on_tick(TickInput {
+            now_wall_ms: 610_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("KeePassXC.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: hot,
+        });
+        let closed_code = omit_tick.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(closed_code.metadata["app"], "code.exe");
+        let omit_samp = omit_tick.iter().find(|e| e.kind == "system_sample").unwrap();
+        let omit_procs = omit_samp.metadata["top_processes"].as_array().unwrap();
+        assert_eq!(omit_procs.len(), 1);
+        assert_eq!(omit_procs[0]["name"], "code.exe");
+
+        let end = tracker.flush_shutdown(620_000, 19800);
+        assert_eq!(end.len(), 1); // Only agent_stop; KeePassXC.exe was omitted!
+        assert_eq!(end[0].metadata["state"], "agent_stop");
     }
 }

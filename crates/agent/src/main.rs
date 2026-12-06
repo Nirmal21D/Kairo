@@ -7,12 +7,12 @@ mod uploader;
 
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use reqwest::Client;
 use telemetry_core::{DEFAULT_IDLE_THRESHOLD_SECS, logging::RotatingFile};
 use tracing_subscriber::EnvFilter;
@@ -22,7 +22,7 @@ use crate::{
         MetricsCollector, local_now, os_uptime_ms, sample_windows_activity, spawn_power_listener,
     },
     queue::LocalQueue,
-    sampler::{ActivityTracker, PowerEvent, SamplerConfig, TickInput},
+    sampler::{ActivityTracker, IgnoreMode, PendingEvent, PowerEvent, SamplerConfig, TickInput},
 };
 
 #[derive(Parser)]
@@ -54,6 +54,22 @@ struct Cli {
     #[arg(long, env = "TELEMETRY_AGENT_STOP_FILE")]
     stop_file: Option<PathBuf>,
 
+    /// Optional pause-file path; while this file exists, all collection stops (`agent_stop:paused`).
+    #[arg(long, env = "TELEMETRY_AGENT_PAUSE_FILE")]
+    pause_file: Option<PathBuf>,
+
+    /// Comma-separated executable names to redact/omit (e.g. KeePassXC.exe,Bitwarden.exe).
+    #[arg(long, env = "TELEMETRY_IGNORE_APPS", value_delimiter = ',')]
+    ignore_apps: Vec<String>,
+
+    /// Optional newline-separated ignore-list file (defaults to %LOCALAPPDATA%\PersonalTelemetryHub\ignore-apps.txt).
+    #[arg(long, env = "TELEMETRY_IGNORE_APPS_FILE")]
+    ignore_apps_file: Option<PathBuf>,
+
+    /// How ignored executables are recorded (`private` replaces with "(private)", `omit` skips them completely).
+    #[arg(long, env = "TELEMETRY_IGNORE_MODE", value_enum, default_value_t = CliIgnoreMode::Private)]
+    ignore_mode: CliIgnoreMode,
+
     /// Attach or allocate a visible console window and mirror logs to stdout/stderr.
     #[arg(long, default_value_t = false)]
     console: bool,
@@ -81,6 +97,21 @@ struct Cli {
     /// Normal interval (seconds) between system_sample events (drops to sample_secs on slowdown).
     #[arg(long, env = "TELEMETRY_SYSTEM_SAMPLE_SECS", default_value_t = 15)]
     system_sample_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliIgnoreMode {
+    Private,
+    Omit,
+}
+
+impl From<CliIgnoreMode> for IgnoreMode {
+    fn from(value: CliIgnoreMode) -> Self {
+        match value {
+            CliIgnoreMode::Private => Self::Private,
+            CliIgnoreMode::Omit => Self::Omit,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,6 +217,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .join("agent.stop")
     });
     let _ = std::fs::remove_file(&stop_file);
+    let pause_file = cli.pause_file.clone().unwrap_or_else(|| {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&data_dir)
+            .join("agent.pause")
+    });
+    let ignore_apps_file = cli.ignore_apps_file.clone().unwrap_or_else(|| {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&data_dir)
+            .join("ignore-apps.txt")
+    });
 
     init_logging(&log_path, mirror_console)?;
 
@@ -209,6 +254,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(LocalQueue::open(&db_path).await?)
     };
 
+    let ignore_mode: IgnoreMode = cli.ignore_mode.into();
+    let mut ignore_watcher = IgnoreAppsWatcher::new(cli.ignore_apps.clone(), ignore_apps_file.clone());
+    let initial_ignored = ignore_watcher.reload_if_changed().unwrap_or_default();
+
     tracing::info!(
         dry_run = cli.dry_run,
         epoch = queue.as_ref().map(|q| q.epoch()).unwrap_or("(dry-run)"),
@@ -216,6 +265,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log = %log_path.display(),
         server_url = if cli.dry_run { "(dry-run)" } else { server_url.as_str() },
         idle_secs = cli.idle_secs,
+        ignore_count = initial_ignored.len(),
+        ignore_mode = ?ignore_mode,
+        pause_file = %pause_file.display(),
         "telemetry-agent starting"
     );
 
@@ -223,6 +275,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         flush_interval_ms: (cli.flush_secs.max(5) as i64) * 1000,
         idle_threshold_ms: cli.idle_secs.max(10) * 1000,
         system_sample_interval_ms: (cli.system_sample_secs.max(5) as i64) * 1000,
+        ignored_apps: initial_ignored,
+        ignore_mode,
         ..SamplerConfig::default()
     };
 
@@ -232,16 +286,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (now_ms, tz_secs) = local_now();
     let uptime_ms = os_uptime_ms();
     let prior = queue.as_ref().map(|q| q.prior_state());
-    let start_events = tracker.startup_events(now_ms, tz_secs, uptime_ms, prior);
+    let mut start_events = tracker.startup_events(now_ms, tz_secs, uptime_ms, prior);
+    let mut is_paused = pause_file.exists();
+    if is_paused {
+        tracing::info!(path = %pause_file.display(), "pause file present at startup; collection paused");
+        start_events.extend(tracker.flush_pause(now_ms, tz_secs));
+    }
+    let mut dry_seq: i64 = 1;
     if let Some(q) = &queue {
         q.enqueue_batch(&start_events, now_ms, uptime_ms).await?;
     } else {
-        for (i, ev) in start_events.iter().enumerate() {
-            println!(
-                "[dry-run] {}",
-                serde_json::to_string(&ev.into_ingest_event(i as i64 + 1))?
-            );
-        }
+        print_dry_run_events(&start_events, &mut dry_seq)?;
     }
 
     let client = Client::builder()
@@ -254,7 +309,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut last_mono = Instant::now();
     let mut backoff_until: Option<Instant> = None;
     let mut upload_failures: u32 = 0;
-    let mut dry_seq: i64 = start_events.len() as i64 + 1;
     let mut ticks: u64 = 0;
     let mut session_ended_via_os = false;
 
@@ -274,7 +328,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let is_ending = matches!(power_ev, PowerEvent::SessionEnding { .. });
                 let is_resume = matches!(power_ev, PowerEvent::Resume { .. });
 
-                let events = tracker.on_power_event(power_ev);
+                let events = if is_paused && !is_ending {
+                    Vec::new()
+                } else {
+                    tracker.on_power_event(power_ev)
+                };
                 if !events.is_empty() {
                     if let Some(q) = &queue {
                         if let Err(e) = q.enqueue_batch(&events, now_ms, up_ms).await {
@@ -291,13 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             let _ = uploader::flush_once(&client, &server_url, &token, q).await;
                         }
                     } else {
-                        for ev in &events {
-                            println!(
-                                "[dry-run] {}",
-                                serde_json::to_string(&ev.into_ingest_event(dry_seq))?
-                            );
-                            dry_seq += 1;
-                        }
+                        print_dry_run_events(&events, &mut dry_seq)?;
                     }
                 }
 
@@ -315,20 +367,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let mono_elapsed_ms = now_mono.duration_since(last_mono).as_millis() as i64;
                 last_mono = now_mono;
 
+                if let Some(updated_ignored) = ignore_watcher.reload_if_changed() {
+                    tracing::info!(
+                        count = updated_ignored.len(),
+                        file = %ignore_apps_file.display(),
+                        "updated ignore-apps list"
+                    );
+                    tracker.set_ignored_apps(updated_ignored, ignore_mode);
+                }
+
                 let (now_ms, tz_secs) = local_now();
                 let up_ms = os_uptime_ms();
-                let (active_app, idle_ms, is_locked) = sample_windows_activity();
-                let metrics = collector.collect();
+                let pause_exists = pause_file.exists();
 
-                let events = tracker.on_tick(TickInput {
-                    now_wall_ms: now_ms,
-                    tz_offset_secs: tz_secs,
-                    mono_elapsed_ms,
-                    active_app,
-                    idle_ms,
-                    is_locked,
-                    metrics,
-                });
+                let events = if pause_exists {
+                    if !is_paused {
+                        is_paused = true;
+                        tracing::info!(path = %pause_file.display(), "pause file detected; stopping collection");
+                        tracker.flush_pause(now_ms, tz_secs)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut batch = Vec::new();
+                    if is_paused {
+                        is_paused = false;
+                        tracing::info!(path = %pause_file.display(), "pause file removed; resuming collection");
+                        batch.push(tracker.resume_from_pause(now_ms, tz_secs));
+                    }
+                    let (active_app, idle_ms, is_locked) = sample_windows_activity();
+                    let metrics = collector.collect();
+                    batch.extend(tracker.on_tick(TickInput {
+                        now_wall_ms: now_ms,
+                        tz_offset_secs: tz_secs,
+                        mono_elapsed_ms,
+                        active_app,
+                        idle_ms,
+                        is_locked,
+                        metrics,
+                    }));
+                    batch
+                };
 
                 if let Some(q) = &queue {
                     if !events.is_empty()
@@ -370,13 +449,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                     }
                 } else {
-                    for ev in &events {
-                        println!(
-                            "[dry-run] {}",
-                            serde_json::to_string(&ev.into_ingest_event(dry_seq))?
-                        );
-                        dry_seq += 1;
-                    }
+                    print_dry_run_events(&events, &mut dry_seq)?;
                 }
             }
             _ = shutdown_signal(&stop_file) => {
@@ -389,9 +462,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !session_ended_via_os {
         let (now_ms, tz_secs) = local_now();
         let up_ms = os_uptime_ms();
-        let stop_events = tracker.flush_shutdown(now_ms, tz_secs);
+        let stop_events = if is_paused {
+            Vec::new()
+        } else {
+            tracker.flush_shutdown(now_ms, tz_secs)
+        };
         if let Some(q) = queue {
-            if let Err(e) = q.enqueue_batch(&stop_events, now_ms, up_ms).await {
+            if !stop_events.is_empty()
+                && let Err(e) = q.enqueue_batch(&stop_events, now_ms, up_ms).await
+            {
                 tracing::error!(error = %e, "failed to enqueue shutdown events");
             }
             let _ = q.mark_clean_exit(now_ms, up_ms).await;
@@ -402,19 +481,100 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             q.close().await;
         } else {
-            for ev in &stop_events {
-                println!(
-                    "[dry-run] {}",
-                    serde_json::to_string(&ev.into_ingest_event(dry_seq))?
-                );
-                dry_seq += 1;
-            }
+            print_dry_run_events(&stop_events, &mut dry_seq)?;
         }
     } else if let Some(q) = queue {
         q.close().await;
     }
 
     Ok(())
+}
+
+fn print_dry_run_events(
+    events: &[PendingEvent],
+    dry_seq: &mut i64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for ev in events {
+        println!(
+            "[dry-run] {}",
+            serde_json::to_string(&ev.into_ingest_event(*dry_seq))?
+        );
+        *dry_seq += 1;
+    }
+    Ok(())
+}
+
+struct IgnoreAppsWatcher {
+    cli_apps: Vec<String>,
+    file_path: PathBuf,
+    initialized: bool,
+    last_exists: bool,
+    last_mtime: Option<SystemTime>,
+}
+
+impl IgnoreAppsWatcher {
+    fn new(cli_apps: Vec<String>, file_path: PathBuf) -> Self {
+        Self {
+            cli_apps,
+            file_path,
+            initialized: false,
+            last_exists: false,
+            last_mtime: None,
+        }
+    }
+
+    fn reload_if_changed(&mut self) -> Option<Vec<String>> {
+        let meta = std::fs::metadata(&self.file_path).ok();
+        let exists = meta.is_some();
+        let mtime = meta.and_then(|m| m.modified().ok());
+        if self.initialized && exists == self.last_exists && mtime == self.last_mtime {
+            return None;
+        }
+        self.initialized = true;
+        self.last_exists = exists;
+        self.last_mtime = mtime;
+
+        let mut merged = Vec::new();
+        for entry in &self.cli_apps {
+            push_unique_exe(&mut merged, entry);
+        }
+        if exists && let Ok(raw) = std::fs::read_to_string(&self.file_path) {
+            for entry in parse_ignore_file_contents(&raw) {
+                push_unique_exe(&mut merged, &entry);
+            }
+        }
+        Some(merged)
+    }
+}
+
+fn push_unique_exe(target: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let exe = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim();
+    if exe.is_empty() {
+        return;
+    }
+    if !target.iter().any(|existing| existing.eq_ignore_ascii_case(exe)) {
+        target.push(exe.to_owned());
+    }
+}
+
+fn parse_ignore_file_contents(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let clean = line.trim_start_matches('\u{FEFF}').trim();
+        if clean.is_empty() || clean.starts_with('#') {
+            continue;
+        }
+        push_unique_exe(&mut out, clean);
+    }
+    out
 }
 
 fn init_logging(
@@ -499,5 +659,54 @@ mod tests {
             .await
             .expect("shutdown_signal should complete promptly on stop file");
         assert!(!stop_path.exists());
+    }
+
+    #[test]
+    fn ignore_apps_watcher_parses_comments_dedupes_and_reloads_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "telemetry_ignore_watcher_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ignore_path = dir.join("ignore-apps.txt");
+
+        let mut watcher =
+            IgnoreAppsWatcher::new(vec!["KeePassXC.exe".to_owned()], ignore_path.clone());
+
+        // Missing file still returns CLI list on first load, then None while unchanged.
+        assert_eq!(
+            watcher.reload_if_changed(),
+            Some(vec!["KeePassXC.exe".to_owned()])
+        );
+        assert_eq!(watcher.reload_if_changed(), None);
+
+        // Creating ignore-apps.txt reloads, strips comments/BOM/paths, and deduplicates.
+        std::fs::write(
+            &ignore_path,
+            "\u{FEFF}# Password managers & private browsers\nkeepassxc.exe\nC:\\Tools\\Bitwarden.exe\n\nTor.exe\n",
+        )
+        .unwrap();
+        let updated = watcher.reload_if_changed().unwrap();
+        assert_eq!(
+            updated,
+            vec![
+                "KeePassXC.exe".to_owned(),
+                "Bitwarden.exe".to_owned(),
+                "Tor.exe".to_owned()
+            ]
+        );
+        assert_eq!(watcher.reload_if_changed(), None);
+
+        // Deleting file reloads back to CLI-only list.
+        std::fs::remove_file(&ignore_path).unwrap();
+        assert_eq!(
+            watcher.reload_if_changed(),
+            Some(vec!["KeePassXC.exe".to_owned()])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
