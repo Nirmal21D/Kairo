@@ -8,7 +8,15 @@ mod listenbrainz;
 mod queries;
 mod rollups;
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -24,6 +32,11 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "telemetry-server", about = "Personal Telemetry Hub server")]
 struct Cli {
+    /// Optional path to a KEY=VALUE env file (e.g. %LOCALAPPDATA%\PersonalTelemetryHub\server.env).
+    /// Variables already set in the process environment take precedence.
+    #[arg(long, env = "TELEMETRY_ENV_FILE", global = true)]
+    env_file: Option<PathBuf>,
+
     /// Path to the SQLite database file.
     #[arg(
         long,
@@ -44,6 +57,14 @@ enum Command {
         /// Socket address to bind (Tailscale IP in production, loopback by default).
         #[arg(long, env = "TELEMETRY_BIND", default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
+
+        /// Optional file path for server logs (recommended when running via Task Scheduler).
+        #[arg(long, env = "TELEMETRY_SERVER_LOG")]
+        log_path: Option<PathBuf>,
+
+        /// Detach console window on Windows after startup (for Task Scheduler runs).
+        #[arg(long, default_value_t = false)]
+        background: bool,
     },
     /// Manage registered devices and revocable ingest tokens.
     Device {
@@ -118,9 +139,80 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .with_state(pool)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Load --env-file BEFORE Tokio spawns worker threads so mutating process env is single-threaded.
+    if let Some(env_path) = find_env_file_arg() {
+        load_env_file(&env_path)?;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+fn find_env_file_arg() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--env-file" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--env-file=")
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    std::env::var_os("TELEMETRY_ENV_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn load_env_file(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read env file '{}': {e}", path.display()))?;
+    // Strip UTF-8 BOM if written by Windows PowerShell 5.1 Set-Content -Encoding UTF8.
+    let content = raw.trim_start_matches('\u{FEFF}');
+    for (idx, line) in content.lines().enumerate() {
+        if let Some((key, val)) = parse_env_line(line)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?
+            && std::env::var_os(&key).is_none()
+        {
+            // SAFETY: Called in main() before Tokio runtime or any background thread is spawned.
+            unsafe {
+                std::env::set_var(OsString::from(key), OsString::from(val));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_env_line(line: &str) -> Result<Option<(String, String)>, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+        return Err("expected KEY=VALUE".to_owned());
+    };
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err("empty key before '='".to_owned());
+    }
+    let val_trimmed = raw_val.trim();
+    let val = if (val_trimmed.starts_with('"') && val_trimmed.ends_with('"') && val_trimmed.len() >= 2)
+        || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'') && val_trimmed.len() >= 2)
+    {
+        val_trimmed[1..val_trimmed.len() - 1].to_owned()
+    } else {
+        val_trimmed.to_owned()
+    };
+    Ok(Some((key.to_owned(), val)))
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
+    let _ = &cli.env_file;
 
     match cli.command {
         None => {
@@ -129,10 +221,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let bind: SocketAddr = bind_raw
                 .parse()
                 .expect("TELEMETRY_BIND must be a valid socket address like 100.x.y.z:8080");
-            run_server(&cli.db_path, bind).await?;
+            let log_path = std::env::var_os("TELEMETRY_SERVER_LOG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            run_server(&cli.db_path, bind, log_path.as_deref(), false).await?;
         }
-        Some(Command::Serve { bind }) => {
-            run_server(&cli.db_path, bind).await?;
+        Some(Command::Serve {
+            bind,
+            log_path,
+            background,
+        }) => {
+            run_server(&cli.db_path, bind, log_path.as_deref(), background).await?;
         }
         Some(Command::Device { action }) => {
             let pool = db::open_pool(&cli.db_path).await?;
@@ -237,26 +336,145 @@ async fn handle_device_cli(
     Ok(())
 }
 
-async fn run_server(
-    db_path: &PathBuf,
-    addr: SocketAddr,
+#[derive(Clone)]
+struct ServerLogSink {
+    file: Option<Arc<Mutex<File>>>,
+    mirror_stderr: bool,
+}
+
+impl Write for ServerLogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(f) = &self.file {
+            f.lock().unwrap().write_all(buf)?;
+        }
+        if self.mirror_stderr {
+            let _ = std::io::stderr().write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = &self.file {
+            f.lock().unwrap().flush()?;
+        }
+        if self.mirror_stderr {
+            let _ = std::io::stderr().flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ServerLogSink {
+    type Writer = ServerLogSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn init_server_logging(
+    log_path: Option<&Path>,
+    background: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let file = if let Some(path) = log_path {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        Some(Arc::new(Mutex::new(
+            OpenOptions::new().create(true).append(true).open(path)?,
+        )))
+    } else {
+        None
+    };
+
+    let mirror_stderr = !background || file.is_none();
+    let sink = ServerLogSink {
+        file,
+        mirror_stderr,
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,telemetry_server=debug")),
         )
+        .with_ansi(log_path.is_none() && !background)
+        .with_writer(sink)
         .init();
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn detach_console_if_background(background: bool) {
+    if background {
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detach_console_if_background(_background: bool) {}
+
+async fn bind_with_retry(
+    addr: SocketAddr,
+    retry_delay: Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<TcpListener>, std::io::Error> {
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(Some(listener)),
+            Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {
+                tracing::warn!(
+                    %addr,
+                    retry_secs = retry_delay.as_secs(),
+                    "bind address not available yet (waiting for Tailscale interface); retrying"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn run_server(
+    db_path: &Path,
+    addr: SocketAddr,
+    log_path: Option<&Path>,
+    background: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    detach_console_if_background(background);
+    init_server_logging(log_path, background)?;
 
     let pool = db::open_pool(db_path).await?;
     tracing::info!(path = %db_path.display(), "database ready (WAL + migrations applied)");
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
+    let Some(listener) =
+        bind_with_retry(addr, Duration::from_secs(3), &mut shutdown_rx).await?
+    else {
+        tracing::info!("shutdown received before bind completed");
+        return Ok(());
+    };
+
     let poller_handle = match listenbrainz::ListenBrainzConfig::from_env() {
         Ok(Some(lb_cfg)) => Some(listenbrainz::spawn_poller(
             pool.clone(),
             lb_cfg,
-            shutdown_rx,
+            shutdown_rx.clone(),
         )),
         Ok(None) => {
             tracing::info!("LISTENBRAINZ_USER not set; ListenBrainz poller disabled");
@@ -266,11 +484,17 @@ async fn run_server(
     };
 
     let app = build_router(pool);
-    let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "listening");
 
+    let mut serve_shutdown_rx = shutdown_rx.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            while !*serve_shutdown_rx.borrow() {
+                if serve_shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
         .await?;
 
     let _ = shutdown_tx.send(true);
@@ -309,4 +533,44 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_env_line_handles_comments_quotes_and_equals_in_values() {
+        assert_eq!(parse_env_line("").unwrap(), None);
+        assert_eq!(parse_env_line("  # comment ").unwrap(), None);
+        assert_eq!(
+            parse_env_line("LISTENBRAINZ_USER=Nirmal21").unwrap(),
+            Some(("LISTENBRAINZ_USER".to_owned(), "Nirmal21".to_owned()))
+        );
+        assert_eq!(
+            parse_env_line("LISTENBRAINZ_CONTACT=\"me@example.com\"").unwrap(),
+            Some(("LISTENBRAINZ_CONTACT".to_owned(), "me@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_env_line("\u{FEFF}TELEMETRY_DB_PATH=test.db".trim_start_matches('\u{FEFF}')).unwrap(),
+            Some(("TELEMETRY_DB_PATH".to_owned(), "test.db".to_owned()))
+        );
+        assert!(parse_env_line("NO_EQUALS_LINE").is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_with_retry_stops_cleanly_on_shutdown_when_addr_unavailable() {
+        // 192.0.2.1 is TEST-NET-1 (unassigned locally), triggering AddrNotAvailable.
+        let unroutable: SocketAddr = "192.0.2.1:8080".parse().unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+
+        let res = bind_with_retry(unroutable, Duration::from_millis(20), &mut rx)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+    }
 }
