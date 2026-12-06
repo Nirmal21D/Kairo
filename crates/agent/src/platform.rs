@@ -149,6 +149,10 @@ fn sanitize_exe_name(raw: &str) -> String {
         .to_owned()
 }
 
+fn is_lock_screen_exe(name: &str) -> bool {
+    name.eq_ignore_ascii_case("LockApp.exe") || name.eq_ignore_ascii_case("LogonUI.exe")
+}
+
 /// Returns the foreground executable filename only (never window titles or paths),
 /// elapsed idle milliseconds since last input (never keystrokes), and lock-screen state.
 #[cfg(windows)]
@@ -168,7 +172,7 @@ pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
 
     const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
 
-    let is_locked = unsafe {
+    let desktop_locked = unsafe {
         let hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
         if hdesk.is_null() {
             true
@@ -190,7 +194,7 @@ pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
         }
     };
 
-    let active_app = if is_locked {
+    let raw_app = if desktop_locked {
         None
     } else {
         unsafe {
@@ -224,10 +228,28 @@ pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
         }
     };
 
+    // On Windows 11, Win+L often renders LockApp.exe on the user desktop instead of
+    // switching away from the input desktop; treat LockApp.exe / LogonUI.exe as locked.
+    let is_locked = desktop_locked || raw_app.as_deref().is_some_and(is_lock_screen_exe);
+    let active_app = if is_locked { None } else { raw_app };
+
     (active_app, idle_ms, is_locked)
 }
 
 #[cfg(not(windows))]
 pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
     (None, 0, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_windows_lock_screen_executables() {
+        assert!(is_lock_screen_exe("LockApp.exe"));
+        assert!(is_lock_screen_exe("lockapp.exe"));
+        assert!(is_lock_screen_exe("LogonUI.exe"));
+        assert!(!is_lock_screen_exe("brave.exe"));
+    }
 }

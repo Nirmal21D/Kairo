@@ -72,7 +72,7 @@ impl Default for SamplerConfig {
             sleep_jump_threshold_ms: 15_000,
             slowdown_cpu_pct: 80.0,
             slowdown_temp_c: 85.0,
-            slowdown_ram_pct: 90.0,
+            slowdown_ram_pct: 95.0,
             low_freq_proc_every_n: 20, // ~5 minutes at 15s cadence
         }
     }
