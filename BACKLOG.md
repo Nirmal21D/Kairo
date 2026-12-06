@@ -13,6 +13,7 @@ Ideas and future phases intentionally deferred out of Phase 0 and Phase 1 so the
 - Implement raw-event retention job for high-frequency laptop samples (30 days raw, hourly/daily rollups + low-volume events kept forever; **do not enable deletion until the rollup job is built and tested**)
 - Per-kind `metadata` schema/field allow-list validation so window titles or disallowed fields can never be stored accidentally
 - Move the clock-skew `future_timestamp` flag out of `events.metadata` into its own column before Phase 3's metadata allow-list lands
+- Replace the used-RAM-percentage slowdown trigger with a composite rule (CPU, low available memory, disk queue) for Phase 5's "why is this slow" view
 - Dashboard authentication (revisit if the Tailscale tailnet is ever shared beyond your own devices)
 
 ## Future Views & Capabilities
