@@ -36,8 +36,21 @@ pub struct ComputedDayCoverage {
     pub tz_offset_secs: i32,
     pub observed_secs: i64,
     pub asleep_secs: i64,
+    pub agent_stopped_secs: i64,
     pub missing_secs: i64,
     pub event_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffKind {
+    DeviceOff,
+    AgentStopped,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenOff {
+    start_ms: i64,
+    kind: OffKind,
 }
 
 /// Rebuilds the entire `coverage` cache table from `events` atomically and idempotently.
@@ -92,15 +105,16 @@ async fn insert_coverage_rows(
         sqlx::query(
             "INSERT INTO coverage (
                 device_id, day, tz_offset_secs, observed_secs, asleep_secs,
-                missing_secs, event_count, updated_at_utc_ms
+                agent_stopped_secs, missing_secs, event_count, updated_at_utc_ms
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
         )
         .bind(&row.device_id)
         .bind(&row.day)
         .bind(row.tz_offset_secs)
         .bind(row.observed_secs)
         .bind(row.asleep_secs)
+        .bind(row.agent_stopped_secs)
         .bind(row.missing_secs)
         .bind(row.event_count)
         .bind(updated_at_utc_ms)
@@ -131,11 +145,12 @@ async fn compute_device_coverage(
 
     let mut observed_raw: Vec<Interval> = Vec::new();
     let mut asleep_raw: Vec<Interval> = Vec::new();
+    let mut stopped_raw: Vec<Interval> = Vec::new();
     let mut day_tz: BTreeMap<Date, i32> = BTreeMap::new();
     let mut day_counts: BTreeMap<Date, i64> = BTreeMap::new();
 
     let mut last_sample_ms: Option<i64> = None;
-    let mut off_since_ms: Option<i64> = None;
+    let mut open_off: Option<OpenOff> = None;
 
     for ev in &events {
         let offset = UtcOffset::from_whole_seconds(ev.tz_offset_secs).unwrap_or(UtcOffset::UTC);
@@ -181,22 +196,87 @@ async fn compute_device_coverage(
                     .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_owned));
 
                 match state.as_deref() {
-                    Some("suspend") | Some("shutdown") | Some("agent_stop") => {
-                        if off_since_ms.is_none() {
-                            off_since_ms = Some(ev.start_utc_ms);
+                    Some("suspend") | Some("shutdown") => {
+                        match open_off {
+                            None => {
+                                open_off = Some(OpenOff {
+                                    start_ms: ev.start_utc_ms,
+                                    kind: OffKind::DeviceOff,
+                                });
+                            }
+                            Some(ref mut off) => {
+                                // OS suspend/shutdown upgrades any prior agent_stop to device asleep/off.
+                                off.kind = OffKind::DeviceOff;
+                            }
                         }
                         last_sample_ms = None;
                     }
-                    Some("resume") | Some("boot") | Some("agent_start") => {
-                        if let Some(start_off) = off_since_ms.take()
-                            && ev.start_utc_ms > start_off
+                    Some("agent_stop") => {
+                        if open_off.is_none() {
+                            open_off = Some(OpenOff {
+                                start_ms: ev.start_utc_ms,
+                                kind: OffKind::AgentStopped,
+                            });
+                        }
+                        last_sample_ms = None;
+                    }
+                    Some("resume") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
                         {
                             asleep_raw.push(Interval {
-                                start_ms: start_off,
+                                start_ms: off.start_ms,
                                 end_ms: ev.start_utc_ms,
                             });
-                            // Ensure every intermediate local day spanned by sleep/off is included.
-                            add_spanned_dates(&mut day_tz, start_off, ev.start_utc_ms, ev.tz_offset_secs);
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
+                        last_sample_ms = Some(ev.start_utc_ms);
+                    }
+                    Some("boot") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
+                        {
+                            asleep_raw.push(Interval {
+                                start_ms: off.start_ms,
+                                end_ms: ev.start_utc_ms,
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
+                        // OS is up from boot until the user logs in and agent_start fires.
+                        open_off = Some(OpenOff {
+                            start_ms: ev.start_utc_ms,
+                            kind: OffKind::AgentStopped,
+                        });
+                        last_sample_ms = Some(ev.start_utc_ms);
+                    }
+                    Some("agent_start") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
+                        {
+                            let target = match off.kind {
+                                OffKind::DeviceOff => &mut asleep_raw,
+                                OffKind::AgentStopped => &mut stopped_raw,
+                            };
+                            target.push(Interval {
+                                start_ms: off.start_ms,
+                                end_ms: ev.start_utc_ms,
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
                         }
                         last_sample_ms = Some(ev.start_utc_ms);
                     }
@@ -207,20 +287,25 @@ async fn compute_device_coverage(
         }
     }
 
-    // If the device is currently suspended/stopped up to `now_utc_ms`, count that tail as asleep/off.
-    if let Some(start_off) = off_since_ms
-        && now_utc_ms > start_off
+    // If the device is currently suspended/stopped up to `now_utc_ms`, classify the open tail.
+    if let Some(off) = open_off
+        && now_utc_ms > off.start_ms
     {
         let fallback_tz = *day_tz.values().next_back().unwrap_or(&0);
-        asleep_raw.push(Interval {
-            start_ms: start_off,
+        let target = match off.kind {
+            OffKind::DeviceOff => &mut asleep_raw,
+            OffKind::AgentStopped => &mut stopped_raw,
+        };
+        target.push(Interval {
+            start_ms: off.start_ms,
             end_ms: now_utc_ms,
         });
-        add_spanned_dates(&mut day_tz, start_off, now_utc_ms, fallback_tz);
+        add_spanned_dates(&mut day_tz, off.start_ms, now_utc_ms, fallback_tz);
     }
 
     let observed_merged = merge_intervals(observed_raw);
     let asleep_merged = merge_intervals(asleep_raw);
+    let stopped_merged = merge_intervals(stopped_raw);
 
     let all_days: BTreeSet<Date> = day_tz.keys().copied().collect();
     let mut result = Vec::new();
@@ -240,14 +325,25 @@ async fn compute_device_coverage(
         let span_secs = (eval_end_ms - day_start_ms) / 1000;
         let obs_in_day = clip_intervals(&observed_merged, day_start_ms, eval_end_ms);
         let asleep_in_day = clip_intervals(&asleep_merged, day_start_ms, eval_end_ms);
-        // Never double-count any millisecond as both observed and asleep.
+        let stopped_in_day = clip_intervals(&stopped_merged, day_start_ms, eval_end_ms);
+
+        // Priority order: observed > device asleep/off > agent not running > missing.
         let asleep_net = subtract_intervals(&asleep_in_day, &obs_in_day);
+        let stopped_minus_obs = subtract_intervals(&stopped_in_day, &obs_in_day);
+        let stopped_net = subtract_intervals(&stopped_minus_obs, &asleep_net);
 
         let observed_secs = (total_ms(&obs_in_day) / 1000).min(span_secs);
-        let asleep_secs = (total_ms(&asleep_net) / 1000).min(span_secs.saturating_sub(observed_secs));
+        let asleep_secs =
+            (total_ms(&asleep_net) / 1000).min(span_secs.saturating_sub(observed_secs));
+        let agent_stopped_secs = (total_ms(&stopped_net) / 1000).min(
+            span_secs
+                .saturating_sub(observed_secs)
+                .saturating_sub(asleep_secs),
+        );
         let missing_secs = span_secs
             .saturating_sub(observed_secs)
-            .saturating_sub(asleep_secs);
+            .saturating_sub(asleep_secs)
+            .saturating_sub(agent_stopped_secs);
 
         result.push(ComputedDayCoverage {
             device_id: device_id.to_owned(),
@@ -255,6 +351,7 @@ async fn compute_device_coverage(
             tz_offset_secs: tz_secs,
             observed_secs,
             asleep_secs,
+            agent_stopped_secs,
             missing_secs,
             event_count: *day_counts.get(&day).unwrap_or(&0),
         });
@@ -578,10 +675,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_stop_to_agent_start_bridges_fast_startup_gap_as_explained_off_time() {
+    async fn separates_device_asleep_off_from_agent_not_running() {
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "telemetry_coverage_fast_startup_{}.db",
+            "telemetry_coverage_agent_stopped_{}.db",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -595,9 +692,9 @@ mod tests {
         let d = Date::from_calendar_date(2026, time::Month::December, 3).unwrap();
         let (d_start, d_end) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
 
-        // Fast Startup logoff emits agent_stop at 01:00; user turns PC back on at 09:00 -> agent_start.
-        let t_stop = d_start + 3600 * 1000;
-        let t_start = d_start + 9 * 3600 * 1000;
+        // 01:00..03:00 (2h): agent_stop (clean_exit) -> agent_start while OS stayed up => agent not running
+        let t1 = d_start + 3600 * 1000;
+        let t2 = d_start + 3 * 3600 * 1000;
         insert_event(
             &pool,
             "r1",
@@ -605,10 +702,10 @@ mod tests {
             &dev.id,
             1,
             "device_lifecycle",
-            t_stop,
-            t_stop,
+            t1,
+            t1,
             0,
-            "{\"state\":\"agent_stop\",\"reason\":\"logoff\"}",
+            "{\"state\":\"agent_stop\",\"reason\":\"clean_exit\"}",
         )
         .await;
         insert_event(
@@ -618,20 +715,102 @@ mod tests {
             &dev.id,
             2,
             "device_lifecycle",
-            t_start,
-            t_start,
+            t2,
+            t2,
+            0,
+            "{\"state\":\"agent_start\"}",
+        )
+        .await;
+
+        // 04:00..07:00 (3h): suspend -> resume => device asleep/off
+        let t3 = d_start + 4 * 3600 * 1000;
+        let t4 = d_start + 7 * 3600 * 1000;
+        insert_event(
+            &pool,
+            "r3",
+            "e3",
+            &dev.id,
+            3,
+            "device_lifecycle",
+            t3,
+            t3,
+            0,
+            "{\"state\":\"suspend\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r4",
+            "e4",
+            &dev.id,
+            4,
+            "device_lifecycle",
+            t4,
+            t4,
+            0,
+            "{\"state\":\"resume\"}",
+        )
+        .await;
+
+        // 08:00..12:00 (4h): shutdown -> boot at 12:00, then 60s before user logon (agent_start at 12:01)
+        let t5 = d_start + 8 * 3600 * 1000;
+        let t6 = d_start + 12 * 3600 * 1000;
+        let t7 = t6 + 60_000;
+        insert_event(
+            &pool,
+            "r5",
+            "e5",
+            &dev.id,
+            5,
+            "device_lifecycle",
+            t5,
+            t5,
+            0,
+            "{\"state\":\"shutdown\",\"reason\":\"os_shutdown\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r6",
+            "e6",
+            &dev.id,
+            6,
+            "device_lifecycle",
+            t6,
+            t6,
+            0,
+            "{\"state\":\"boot\",\"reason\":\"os_uptime\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r7",
+            "e7",
+            &dev.id,
+            7,
+            "device_lifecycle",
+            t7,
+            t7,
             0,
             "{\"state\":\"agent_start\"}",
         )
         .await;
 
         rebuild_all_at(&pool, d_end + 1000).await.unwrap();
-        let (asleep_secs,): (i64,) =
-            sqlx::query_as("SELECT asleep_secs FROM coverage WHERE day = '2026-12-03';")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(asleep_secs, 8 * 3600);
+        let (observed, asleep, agent_stopped, missing): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT observed_secs, asleep_secs, agent_stopped_secs, missing_secs
+             FROM coverage WHERE day = '2026-12-03';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(observed, 0);
+        // 3h suspend + 4h shutdown->boot = 7h device asleep/off
+        assert_eq!(asleep, 7 * 3600);
+        // 2h agent_stop->agent_start + 60s boot->agent_start (login wait)
+        assert_eq!(agent_stopped, 2 * 3600 + 60);
+        assert_eq!(observed + asleep + agent_stopped + missing, 86400);
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

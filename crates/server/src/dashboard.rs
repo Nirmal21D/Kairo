@@ -182,7 +182,8 @@ fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
                 div {
                     (row.day) " · " (row.device_name) ": "
                     "observed " (format_duration(row.observed_secs * 1000))
-                    " · asleep/off " (format_duration(row.asleep_secs * 1000))
+                    " · device asleep/off " (format_duration(row.asleep_secs * 1000))
+                    " · agent not running " (format_duration(row.agent_stopped_secs * 1000))
                     " · missing " (format_duration(row.missing_secs * 1000))
                     " (" (row.event_count) " events)"
                 }
@@ -226,10 +227,15 @@ fn render_gap_card(
     let start_str = format_local_time(start_utc_ms, tz_offset_secs);
     let end_str = format_local_time(end_utc_ms, tz_offset_secs);
     let (class_name, title, badge) = match kind {
-        GapKind::Explained => (
+        GapKind::DeviceAsleepOrOff => (
             "gap-card",
-            format!("Explained gap: {device_name} asleep / stopped ({dur})"),
-            "explained gap",
+            format!("Explained gap: {device_name} device asleep/off ({dur})"),
+            "device asleep/off",
+        ),
+        GapKind::AgentStopped => (
+            "gap-card",
+            format!("Explained gap: {device_name} agent not running ({dur})"),
+            "agent not running",
         ),
         GapKind::Unexplained => (
             "gap-card gap-unexplained",

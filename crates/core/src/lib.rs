@@ -1,5 +1,7 @@
 //! Shared domain types, constants, and validation helpers for Personal Telemetry Hub.
 
+pub mod logging;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

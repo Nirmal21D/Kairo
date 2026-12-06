@@ -6,7 +6,6 @@ mod sampler;
 mod uploader;
 
 use std::{
-    fs::{File, OpenOptions},
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -15,7 +14,7 @@ use std::{
 
 use clap::Parser;
 use reqwest::Client;
-use telemetry_core::DEFAULT_IDLE_THRESHOLD_SECS;
+use telemetry_core::{DEFAULT_IDLE_THRESHOLD_SECS, logging::RotatingFile};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
@@ -86,7 +85,7 @@ struct Cli {
 
 #[derive(Clone)]
 struct LogSink {
-    file: Arc<Mutex<File>>,
+    file: Arc<Mutex<RotatingFile>>,
     mirror_console: bool,
 }
 
@@ -422,13 +421,7 @@ fn init_logging(
     log_path: &PathBuf,
     mirror_console: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
+    let file = RotatingFile::open_default(log_path)?;
 
     let sink = LogSink {
         file: Arc::new(Mutex::new(file)),

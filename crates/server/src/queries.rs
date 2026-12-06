@@ -141,6 +141,7 @@ pub struct CoverageView {
     pub tz_offset_secs: i32,
     pub observed_secs: i64,
     pub asleep_secs: i64,
+    pub agent_stopped_secs: i64,
     pub missing_secs: i64,
     pub event_count: i64,
     pub updated_at_utc_ms: i64,
@@ -261,7 +262,7 @@ pub async fn list_coverage(
 
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
         "SELECT c.device_id, d.name AS device_name, c.day, c.tz_offset_secs,
-                c.observed_secs, c.asleep_secs, c.missing_secs,
+                c.observed_secs, c.asleep_secs, c.agent_stopped_secs, c.missing_secs,
                 c.event_count, c.updated_at_utc_ms
          FROM coverage c
          JOIN devices d ON d.id = c.device_id
@@ -362,7 +363,8 @@ pub async fn get_music_summary(pool: &SqlitePool) -> Result<MusicSummary, sqlx::
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapKind {
-    Explained,
+    DeviceAsleepOrOff,
+    AgentStopped,
     Unexplained,
 }
 
@@ -430,7 +432,7 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
     //    to insert explicit Explained vs Unexplained gap cards (> UNEXPLAINED_GAP_THRESHOLD_MS).
     struct DeviceTracker {
         earliest_start_ms: i64,
-        newer_was_wake_marker: bool,
+        newer_state: Option<String>,
         device_label: String,
     }
 
@@ -444,18 +446,15 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
                 .device_name
                 .clone()
                 .unwrap_or_else(|| dev_id.clone());
-            let state = lifecycle_state(&item.event);
-            let is_wake_marker = matches!(state, Some("resume" | "boot" | "agent_start"));
-            let is_sleep_marker = matches!(state, Some("suspend" | "shutdown" | "agent_stop"));
+            let state = lifecycle_state(&item.event).map(str::to_owned);
 
             if let Some(tracker) = per_device.get_mut(dev_id) {
                 let gap_ms = tracker.earliest_start_ms.saturating_sub(item.end_utc_ms);
                 if gap_ms > UNEXPLAINED_GAP_THRESHOLD_MS {
-                    let kind = if tracker.newer_was_wake_marker || is_sleep_marker {
-                        GapKind::Explained
-                    } else {
-                        GapKind::Unexplained
-                    };
+                    let kind = classify_timeline_gap(
+                        state.as_deref(),
+                        tracker.newer_state.as_deref(),
+                    );
                     out.push(TimelineItem::Gap {
                         kind,
                         device_name: tracker.device_label.clone(),
@@ -466,16 +465,16 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
                 }
                 if item.start_utc_ms < tracker.earliest_start_ms {
                     tracker.earliest_start_ms = item.start_utc_ms;
-                    tracker.newer_was_wake_marker = is_wake_marker;
-                } else if is_wake_marker {
-                    tracker.newer_was_wake_marker = true;
+                    tracker.newer_state = state;
+                } else if tracker.newer_state.is_none() && state.is_some() {
+                    tracker.newer_state = state;
                 }
             } else {
                 per_device.insert(
                     dev_id.clone(),
                     DeviceTracker {
                         earliest_start_ms: item.start_utc_ms,
-                        newer_was_wake_marker: is_wake_marker,
+                        newer_state: state,
                         device_label: label,
                     },
                 );
@@ -485,6 +484,18 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
     }
 
     out
+}
+
+fn classify_timeline_gap(older_state: Option<&str>, newer_state: Option<&str>) -> GapKind {
+    if matches!(older_state, Some("suspend" | "shutdown"))
+        || matches!(newer_state, Some("resume" | "boot"))
+    {
+        GapKind::DeviceAsleepOrOff
+    } else if older_state == Some("agent_stop") || newer_state == Some("agent_start") {
+        GapKind::AgentStopped
+    } else {
+        GapKind::Unexplained
+    }
 }
 
 fn lifecycle_state(ev: &EventView) -> Option<&str> {
@@ -588,13 +599,41 @@ mod tests {
             }
         ));
 
-        // Later between resume (195_000) and suspend (100_000) should be Explained gap
+        // Later between resume (195_000) and suspend (100_000) should be DeviceAsleepOrOff gap
         assert!(items.iter().any(|it| matches!(
             it,
             TimelineItem::Gap {
-                kind: GapKind::Explained,
+                kind: GapKind::DeviceAsleepOrOff,
                 start_utc_ms: 100_000,
                 end_utc_ms: 195_000,
+                ..
+            }
+        )));
+
+        // Also test agent_stop -> agent_start while OS stayed up renders GapKind::AgentStopped
+        let stop_events = vec![
+            mk_event(
+                "s2",
+                "device_lifecycle",
+                200_000,
+                200_000,
+                json!({"state": "agent_start"}),
+            ),
+            mk_event(
+                "s1",
+                "device_lifecycle",
+                100_000,
+                100_000,
+                json!({"state": "agent_stop", "reason": "clean_exit"}),
+            ),
+        ];
+        let stop_items = build_timeline_items(&stop_events);
+        assert!(stop_items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Gap {
+                kind: GapKind::AgentStopped,
+                start_utc_ms: 100_000,
+                end_utc_ms: 200_000,
                 ..
             }
         )));

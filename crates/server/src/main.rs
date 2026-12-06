@@ -10,7 +10,6 @@ mod rollups;
 
 use std::{
     ffi::OsString,
-    fs::{File, OpenOptions},
     io::{ErrorKind, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -25,7 +24,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use sqlx::SqlitePool;
-use telemetry_core::{DeviceKind, MAX_INGEST_BODY_BYTES};
+use telemetry_core::{DeviceKind, MAX_INGEST_BODY_BYTES, logging::RotatingFile};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -261,6 +260,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 summary.connector_state_count,
                 summary.coverage_count,
             );
+            if summary.integrity_check != "ok" {
+                return Err(format!(
+                    "backup snapshot integrity check failed: {}",
+                    summary.integrity_check
+                )
+                .into());
+            }
         }
         Some(Command::Verify) => {
             let summary = db::verify_database(&cli.db_path).await?;
@@ -364,7 +370,7 @@ async fn handle_device_cli(
 
 #[derive(Clone)]
 struct ServerLogSink {
-    file: Option<Arc<Mutex<File>>>,
+    file: Option<Arc<Mutex<RotatingFile>>>,
     mirror_stderr: bool,
 }
 
@@ -402,12 +408,7 @@ fn init_server_logging(
     background: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let file = if let Some(path) = log_path {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        Some(Arc::new(Mutex::new(
-            OpenOptions::new().create(true).append(true).open(path)?,
-        )))
+        Some(Arc::new(Mutex::new(RotatingFile::open_default(path)?)))
     } else {
         None
     };
