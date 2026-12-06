@@ -14,3 +14,14 @@ verify*
 backup-staging/
 restic-test-repo/
 restore-test/
+
+# Android collector local/secret build artifacts (never commit keys, tokens, or local.properties)
+android/.gradle/
+android/build/
+android/**/build/
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.iml
+.idea/

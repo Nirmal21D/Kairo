@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.PersonalTelemetry" parent="android:Theme.Material.NoActionBar" />
+</resources>
