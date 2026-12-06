@@ -9,7 +9,10 @@ use sqlx::SqlitePool;
 use telemetry_core::PROJECT_NAME;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
-use crate::queries::{self, ConnectorView, EventQuery, EventView, MusicSummary};
+use crate::queries::{
+    self, ConnectorView, CoverageQuery, CoverageView, EventQuery, GapKind, MergedEvent,
+    MusicSummary, TimelineItem,
+};
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
 const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
@@ -28,6 +31,8 @@ select, button { padding: 0.4rem 0.6rem; font-size: 0.9rem; }
 .meta-bar { font-size: 0.85rem; opacity: 0.75; margin-bottom: 0.75rem; }
 .event-list { display: flex; flex-direction: column; gap: 0.65rem; }
 .event-card { border: 1px solid #8884; border-radius: 6px; padding: 0.7rem 0.85rem; }
+.gap-card { border: 1px dashed #8886; border-radius: 6px; padding: 0.55rem 0.85rem; font-size: 0.88rem; opacity: 0.9; }
+.gap-unexplained { border-color: #d97706; }
 .event-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.4rem; font-weight: 600; }
 .event-sub { font-size: 0.84rem; opacity: 0.8; margin-top: 0.25rem; }
 .badge { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 4px; font-size: 0.75rem; border: 1px solid #8885; margin-left: 0.35rem; }
@@ -67,6 +72,10 @@ pub async fn index(
     let connectors = queries::list_connectors(&pool)
         .await
         .map_err(internal_err)?;
+    let coverage = queries::list_coverage(&pool, &CoverageQuery { limit: Some(7), ..Default::default() })
+        .await
+        .map_err(internal_err)?;
+    let timeline_items = queries::build_timeline_items(&events);
 
     let selected_source = filter.clean_source().unwrap_or("");
     let selected_device = filter.clean_device().unwrap_or("");
@@ -98,6 +107,7 @@ pub async fn index(
                 }
 
                 (render_music_summary(&music_summary, &connectors))
+                (render_coverage_summary(&coverage))
 
                 form class="filters"
                     hx-get="/partials/events"
@@ -139,7 +149,7 @@ pub async fn index(
                 }
 
                 div id="events-list" {
-                    (render_events_list(&events))
+                    (render_timeline_list(&timeline_items, events.len()))
                 }
             }
         }
@@ -156,24 +166,83 @@ pub async fn events_partial(
     let events = queries::list_events(&pool, &filter)
         .await
         .map_err(internal_err)?;
-    Ok(Html(render_events_list(&events).into_string()))
+    let timeline_items = queries::build_timeline_items(&events);
+    Ok(Html(render_timeline_list(&timeline_items, events.len()).into_string()))
 }
 
-fn render_events_list(events: &[EventView]) -> Markup {
+fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
+    if coverage.is_empty() {
+        return html! {};
+    }
+
+    html! {
+        section class="summary-box" {
+            div class="summary-title" { "Device Coverage (Derived from Events)" }
+            @for row in coverage {
+                div {
+                    (row.day) " · " (row.device_name) ": "
+                    "observed " (format_duration(row.observed_secs * 1000))
+                    " · asleep/off " (format_duration(row.asleep_secs * 1000))
+                    " · missing " (format_duration(row.missing_secs * 1000))
+                    " (" (row.event_count) " events)"
+                }
+            }
+        }
+    }
+}
+
+fn render_timeline_list(items: &[TimelineItem], raw_count: usize) -> Markup {
     html! {
         div class="meta-bar" {
-            "Showing " (events.len()) " event(s), newest first."
+            "Showing " (items.len()) " timeline item(s) (from " (raw_count) " stored event(s)), newest first."
         }
-        @if events.is_empty() {
+        @if items.is_empty() {
             div class="empty" {
                 "No events stored yet. Register a device and POST a batch to /v1/ingest."
             }
         } @else {
             div class="event-list" {
-                @for ev in events {
-                    (render_event_card(ev))
+                @for item in items {
+                    @match item {
+                        TimelineItem::Event(merged) => (render_event_card(merged)),
+                        TimelineItem::Gap { kind, device_name, start_utc_ms, end_utc_ms, tz_offset_secs } => {
+                            (render_gap_card(*kind, device_name, *start_utc_ms, *end_utc_ms, *tz_offset_secs))
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+fn render_gap_card(
+    kind: GapKind,
+    device_name: &str,
+    start_utc_ms: i64,
+    end_utc_ms: i64,
+    tz_offset_secs: i32,
+) -> Markup {
+    let dur = format_duration(end_utc_ms.saturating_sub(start_utc_ms));
+    let start_str = format_local_time(start_utc_ms, tz_offset_secs);
+    let end_str = format_local_time(end_utc_ms, tz_offset_secs);
+    let (class_name, title, badge) = match kind {
+        GapKind::Explained => (
+            "gap-card",
+            format!("Explained gap: {device_name} asleep / stopped ({dur})"),
+            "explained gap",
+        ),
+        GapKind::Unexplained => (
+            "gap-card gap-unexplained",
+            format!("Unexplained gap: no events from {device_name} for {dur}"),
+            "unexplained gap",
+        ),
+    };
+
+    html! {
+        div class=(class_name) {
+            strong { (title) }
+            span class="badge" { (badge) }
+            div class="event-sub" { (start_str) " → " (end_str) }
         }
     }
 }
@@ -212,9 +281,10 @@ fn render_music_summary(summary: &MusicSummary, connectors: &[ConnectorView]) ->
     }
 }
 
-fn render_event_card(ev: &EventView) -> Markup {
-    let local_time = format_local_time(ev.start_utc_ms, ev.tz_offset_secs);
-    let duration_ms = ev.end_utc_ms.saturating_sub(ev.start_utc_ms);
+fn render_event_card(merged: &MergedEvent) -> Markup {
+    let ev = &merged.event;
+    let local_time = format_local_time(merged.start_utc_ms, ev.tz_offset_secs);
+    let duration_ms = merged.end_utc_ms.saturating_sub(merged.start_utc_ms);
     let has_skew = ev.clock_skew_flagged;
     let meta_pretty = serde_json::to_string_pretty(&ev.metadata).unwrap_or_else(|_| "{}".to_owned());
     let listen_label = if ev.kind == "listen" {
@@ -240,6 +310,9 @@ fn render_event_card(ev: &EventView) -> Markup {
                     }
                     @if let Some(dev_name) = &ev.device_name {
                         span class="badge" { (dev_name) }
+                    }
+                    @if merged.segment_count > 1 {
+                        span class="badge" { (merged.segment_count) " merged chunks" }
                     }
                     @if has_skew {
                         span class="badge badge-warn" { "future_timestamp" }

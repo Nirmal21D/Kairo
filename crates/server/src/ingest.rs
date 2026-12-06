@@ -11,7 +11,7 @@ use telemetry_core::{
 };
 use ulid::Ulid;
 
-use crate::devices;
+use crate::{coverage, devices};
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {
@@ -191,6 +191,12 @@ pub async fn handle_ingest(
     tx.commit()
         .await
         .map_err(|e| IngestError::Internal(format!("failed to commit transaction: {e}")))?;
+
+    if accepted > 0
+        && let Err(e) = coverage::rebuild_for_device(&pool, &device.id, received_at).await
+    {
+        tracing::warn!(device_id = %device.id, error = %e, "failed to refresh coverage cache");
+    }
 
     Ok(Json(IngestBatchResponse {
         accepted,

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
-use crate::devices;
+use crate::{coverage::UNEXPLAINED_GAP_THRESHOLD_MS, devices};
 
 pub const DEFAULT_EVENT_LIMIT: i64 = 100;
 pub const MAX_EVENT_LIMIT: i64 = 500;
@@ -356,4 +358,245 @@ pub async fn get_music_summary(pool: &SqlitePool) -> Result<MusicSummary, sqlx::
         listens_last_24h,
         top_artists,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapKind {
+    Explained,
+    Unexplained,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergedEvent {
+    pub event: EventView,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub segment_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineItem {
+    Event(MergedEvent),
+    Gap {
+        kind: GapKind,
+        device_name: String,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        tz_offset_secs: i32,
+    },
+}
+
+/// Merges consecutive `app_focus` chunks sharing `metadata.session_id` (60s flushes)
+/// and inserts explicit gap markers whenever a device has no events for > 3x the sample interval.
+pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
+    // 1. Merge app_focus segments by (device_id, session_id) while preserving newest-first order.
+    let mut merged: Vec<MergedEvent> = Vec::with_capacity(events.len());
+    let mut session_idx: HashMap<(String, String), usize> = HashMap::new();
+
+    for ev in events {
+        let session_id = if ev.kind == "app_focus" {
+            ev.metadata
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+
+        if let (Some(dev_id), Some(sid)) = (&ev.device_id, session_id) {
+            let key = (dev_id.clone(), sid);
+            if let Some(&idx) = session_idx.get(&key) {
+                let entry = &mut merged[idx];
+                entry.start_utc_ms = entry.start_utc_ms.min(ev.start_utc_ms);
+                entry.end_utc_ms = entry.end_utc_ms.max(ev.end_utc_ms);
+                entry.segment_count += 1;
+                continue;
+            }
+            let idx = merged.len();
+            session_idx.insert(key, idx);
+        }
+
+        merged.push(MergedEvent {
+            start_utc_ms: ev.start_utc_ms,
+            end_utc_ms: ev.end_utc_ms,
+            segment_count: 1,
+            event: ev.clone(),
+        });
+    }
+
+    // 2. Walk newest-first, tracking each device's earliest covered timestamp and lifecycle state
+    //    to insert explicit Explained vs Unexplained gap cards (> UNEXPLAINED_GAP_THRESHOLD_MS).
+    struct DeviceTracker {
+        earliest_start_ms: i64,
+        newer_was_wake_marker: bool,
+        device_label: String,
+    }
+
+    let mut per_device: HashMap<String, DeviceTracker> = HashMap::new();
+    let mut out = Vec::with_capacity(merged.len());
+
+    for item in merged {
+        if let Some(dev_id) = &item.event.device_id {
+            let label = item
+                .event
+                .device_name
+                .clone()
+                .unwrap_or_else(|| dev_id.clone());
+            let state = lifecycle_state(&item.event);
+            let is_wake_marker = matches!(state, Some("resume" | "boot" | "agent_start"));
+            let is_sleep_marker = matches!(state, Some("suspend" | "shutdown" | "agent_stop"));
+
+            if let Some(tracker) = per_device.get_mut(dev_id) {
+                let gap_ms = tracker.earliest_start_ms.saturating_sub(item.end_utc_ms);
+                if gap_ms > UNEXPLAINED_GAP_THRESHOLD_MS {
+                    let kind = if tracker.newer_was_wake_marker || is_sleep_marker {
+                        GapKind::Explained
+                    } else {
+                        GapKind::Unexplained
+                    };
+                    out.push(TimelineItem::Gap {
+                        kind,
+                        device_name: tracker.device_label.clone(),
+                        start_utc_ms: item.end_utc_ms,
+                        end_utc_ms: tracker.earliest_start_ms,
+                        tz_offset_secs: item.event.tz_offset_secs,
+                    });
+                }
+                if item.start_utc_ms < tracker.earliest_start_ms {
+                    tracker.earliest_start_ms = item.start_utc_ms;
+                    tracker.newer_was_wake_marker = is_wake_marker;
+                } else if is_wake_marker {
+                    tracker.newer_was_wake_marker = true;
+                }
+            } else {
+                per_device.insert(
+                    dev_id.clone(),
+                    DeviceTracker {
+                        earliest_start_ms: item.start_utc_ms,
+                        newer_was_wake_marker: is_wake_marker,
+                        device_label: label,
+                    },
+                );
+            }
+        }
+        out.push(TimelineItem::Event(item));
+    }
+
+    out
+}
+
+fn lifecycle_state(ev: &EventView) -> Option<&str> {
+    if ev.kind == "device_lifecycle" {
+        ev.metadata.get("state").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_event(
+        id: &str,
+        kind: &str,
+        start_ms: i64,
+        end_ms: i64,
+        meta: Value,
+    ) -> EventView {
+        EventView {
+            id: id.to_owned(),
+            device_id: Some("dev1".to_owned()),
+            device_name: Some("g15".to_owned()),
+            epoch: Some("ep1".to_owned()),
+            seq: Some(1),
+            source: "laptop".to_owned(),
+            kind: kind.to_owned(),
+            external_id: None,
+            start_utc_ms: start_ms,
+            end_utc_ms: end_ms,
+            tz_offset_secs: 19800,
+            value: None,
+            metadata: meta,
+            clock_skew_flagged: false,
+            created_at_utc_ms: end_ms,
+        }
+    }
+
+    #[test]
+    fn timeline_sums_60s_chunks_by_session_id_and_labels_explained_vs_unexplained_gaps() {
+        // Newest-first order:
+        // - 200_000..260_000 & 140_000..200_000: two 60s chunks for same session_id -> 120s merged!
+        // - 20_000..140_000: 120s unexplained crash gap (> 45s) between 20_000 and 140_000!
+        // - 10_000..20_000: system_sample at 20_000 after resume
+        // - 0..20_000 -> no, 10_000 suspend .. 20_000? Let's make sleep gap 10_000..100_000 and crash 200_000..300_000.
+        let events = vec![
+            mk_event(
+                "e5",
+                "app_focus",
+                360_000,
+                420_000,
+                json!({"app": "code.exe", "session_id": "s1", "closed_reason": "app_switch"}),
+            ),
+            mk_event(
+                "e4",
+                "app_focus",
+                300_000,
+                360_000,
+                json!({"app": "code.exe", "session_id": "s1", "closed_reason": "flush"}),
+            ),
+            // Unexplained gap between e3 (end=200_000) and e4 (start=300_000): 100s > 45s
+            mk_event("e3", "system_sample", 200_000, 200_000, json!({"cpu_pct": 10.0})),
+            mk_event(
+                "e2",
+                "device_lifecycle",
+                195_000,
+                195_000,
+                json!({"state": "resume"}),
+            ),
+            // Explained sleep gap between e1 (end=100_000) and e2 (start=195_000): 95s > 45s
+            mk_event(
+                "e1",
+                "device_lifecycle",
+                100_000,
+                100_000,
+                json!({"state": "suspend"}),
+            ),
+        ];
+
+        let items = build_timeline_items(&events);
+
+        // Merged s1 session card: 300_000..420_000 (120s, 2 segments)
+        let TimelineItem::Event(merged_s1) = &items[0] else {
+            panic!("expected merged app_focus first");
+        };
+        assert_eq!(merged_s1.start_utc_ms, 300_000);
+        assert_eq!(merged_s1.end_utc_ms, 420_000);
+        assert_eq!(merged_s1.segment_count, 2);
+
+        // Next should be Unexplained gap (200_000..300_000)
+        assert!(matches!(
+            items[1],
+            TimelineItem::Gap {
+                kind: GapKind::Unexplained,
+                start_utc_ms: 200_000,
+                end_utc_ms: 300_000,
+                ..
+            }
+        ));
+
+        // Later between resume (195_000) and suspend (100_000) should be Explained gap
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TimelineItem::Gap {
+                kind: GapKind::Explained,
+                start_utc_ms: 100_000,
+                end_utc_ms: 195_000,
+                ..
+            }
+        )));
+    }
 }

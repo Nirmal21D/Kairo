@@ -1,4 +1,5 @@
 mod api;
+mod coverage;
 mod dashboard;
 mod db;
 mod devices;
@@ -62,6 +63,8 @@ enum Command {
     Verify,
     /// Rebuild hourly and daily rollups from existing events (non-destructive).
     Rollups,
+    /// Rebuild the derived per-device daily coverage cache from events.
+    Coverage,
 }
 
 #[derive(Subcommand)]
@@ -167,6 +170,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let pool = db::open_pool(&cli.db_path).await?;
             let rows = rollups::rebuild_rollups(&pool).await?;
             println!("Rebuilt {rows} rollup rows in event_rollups (events untouched).");
+        }
+        Some(Command::Coverage) => {
+            let pool = db::open_pool(&cli.db_path).await?;
+            let rows = coverage::rebuild_all(&pool).await?;
+            println!("Rebuilt {rows} daily coverage rows from events.");
         }
     }
 

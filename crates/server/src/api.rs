@@ -209,16 +209,12 @@ mod tests {
             .unwrap();
         assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
 
-        // Insert a coverage cache row to verify GET /v1/coverage.
-        sqlx::query(
-            "INSERT INTO coverage (device_id, day, tz_offset_secs, observed_secs, asleep_secs, missing_secs, event_count, updated_at_utc_ms)
-             VALUES (?, '2026-12-06', 19800, 3600, 0, 82800, 1, ?);",
-        )
-        .bind(&g15.id)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
+        // Verify /v1/coverage returns the derived coverage row computed automatically on ingest.
+        let (status, cov_body) = get_bytes(&app, "/v1/coverage?device=g15").await;
+        assert_eq!(status, StatusCode::OK);
+        let cov_parsed: CoverageResponse = serde_json::from_str(&cov_body).unwrap();
+        assert_eq!(cov_parsed.count, 1);
+        assert_eq!(cov_parsed.coverage[0].observed_secs, 5);
 
         // Filter /v1/events by source and time window.
         let (status, body) = get_bytes(
@@ -238,13 +234,6 @@ mod tests {
         assert!(!dev_body.contains("token_hash"));
         let dev_parsed: DevicesResponse = serde_json::from_str(&dev_body).unwrap();
         assert_eq!(dev_parsed.count, 2);
-
-        // Verify /v1/coverage returns the cached row.
-        let (status, cov_body) = get_bytes(&app, "/v1/coverage?device=g15").await;
-        assert_eq!(status, StatusCode::OK);
-        let cov_parsed: CoverageResponse = serde_json::from_str(&cov_body).unwrap();
-        assert_eq!(cov_parsed.count, 1);
-        assert_eq!(cov_parsed.coverage[0].observed_secs, 3600);
 
         // Verify vendored htmx.min.js is served from the binary.
         let (status, js_body) = get_bytes(&app, "/static/htmx.min.js").await;
