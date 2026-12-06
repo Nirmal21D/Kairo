@@ -1,16 +1,18 @@
 use axum::{
+    Form,
     extract::{Query, State},
     http::{StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
 };
 use maud::{DOCTYPE, Markup, html};
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use telemetry_core::PROJECT_NAME;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
 use crate::{
-    doomscroll::{self, DoomscrollQuery, DoomscrollSession},
+    doomscroll::{self, DoomscrollConfig, DoomscrollQuery, DoomscrollSession},
     queries::{
         self, ConnectorView, CoverageQuery, CoverageView, EventQuery, GapKind, MergedEvent,
         MusicSummary, TimelineItem,
@@ -116,7 +118,7 @@ pub async fn index(
                 }
 
                 (render_music_summary(&music_summary, &connectors))
-                (render_doomscroll_summary(doom_cfg.threshold_mins, &doom_sessions))
+                (render_doomscroll_summary(&doom_cfg, &doom_sessions))
                 (render_coverage_summary(&coverage))
 
                 form class="filters"
@@ -180,15 +182,29 @@ pub async fn events_partial(
     Ok(Html(render_timeline_list(&timeline_items, events.len()).into_string()))
 }
 
-fn render_doomscroll_summary(threshold_mins: i64, sessions: &[DoomscrollSession]) -> Markup {
-    if sessions.is_empty() {
-        return html! {};
-    }
+#[derive(Debug, Deserialize)]
+pub struct DoomscrollSettingsForm {
+    pub packages: String,
+    pub threshold_mins: i64,
+}
 
+/// `POST /settings/doomscroll` — saves feed package list and threshold directly into SQLite (no JS, no restart).
+pub async fn update_doomscroll_settings(
+    State(pool): State<SqlitePool>,
+    Form(form): Form<DoomscrollSettingsForm>,
+) -> Result<Redirect, Response> {
+    doomscroll::save_config(&pool, Some(&form.packages), Some(form.threshold_mins))
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid doomscroll settings: {e}")).into_response())?;
+    Ok(Redirect::to("/"))
+}
+
+fn render_doomscroll_summary(cfg: &DoomscrollConfig, sessions: &[DoomscrollSession]) -> Markup {
+    let pkg_csv = cfg.packages.join(", ");
     html! {
         section class="summary-box" {
             div class="summary-title" {
-                "Doomscroll Sessions (>= " (threshold_mins) "m)"
+                "Doomscroll (>= " (cfg.threshold_mins) "m · " (sessions.len()) " session(s))"
             }
             @for s in sessions.iter().take(5) {
                 div {
@@ -203,6 +219,22 @@ fn render_doomscroll_summary(threshold_mins: i64, sessions: &[DoomscrollSession]
                         }
                         ")"
                     }
+                }
+            }
+            details style="margin-top:0.45rem;" {
+                summary style="cursor:pointer;opacity:0.85;font-size:0.85rem;" {
+                    "Edit feed packages & threshold (" (cfg.packages.len()) " packages, " (cfg.threshold_mins) "m)"
+                }
+                form method="post" action="/settings/doomscroll" style="margin-top:0.45rem;display:flex;flex-wrap:wrap;gap:0.5rem;align-items:flex-end;" {
+                    label style="flex:1 1 320px;" {
+                        "Feed packages (comma-separated)"
+                        input type="text" name="packages" value=(pkg_csv) style="width:100%;box-sizing:border-box;" {}
+                    }
+                    label {
+                        "Threshold (mins)"
+                        input type="number" name="threshold_mins" min="1" max="720" value=(cfg.threshold_mins) style="width:5rem;" {}
+                    }
+                    button type="submit" { "Save" }
                 }
             }
         }

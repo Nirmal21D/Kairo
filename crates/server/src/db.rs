@@ -225,6 +225,7 @@ mod tests {
                 "connector_state",
                 "coverage",
                 "devices",
+                "doomscroll_config",
                 "event_rollups",
                 "events",
                 "raw_events"

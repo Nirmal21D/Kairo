@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
+use crate::devices;
+
 pub const DEFAULT_DOOMSCROLL_THRESHOLD_MINS: i64 = 20;
 pub const DOOMSCROLL_BRIDGE_GAP_MS: i64 = 60_000;
 
@@ -42,25 +44,45 @@ pub struct DoomscrollConfig {
     pub threshold_mins: i64,
 }
 
+pub fn parse_packages_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw.split([',', '\n', ';']) {
+        let pkg = entry.trim().to_ascii_lowercase();
+        if pkg.is_empty() || out.iter().any(|existing| existing == &pkg) {
+            continue;
+        }
+        out.push(pkg);
+    }
+    out
+}
+
 impl DoomscrollConfig {
-    pub fn resolve(query: &DoomscrollQuery) -> Self {
+    pub fn defaults() -> Self {
+        Self {
+            packages: DEFAULT_FEED_PACKAGES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            threshold_mins: DEFAULT_DOOMSCROLL_THRESHOLD_MINS,
+        }
+    }
+
+    pub fn resolve_with_saved(saved: Option<Self>, query: &DoomscrollQuery) -> Self {
+        let defaults = Self::defaults();
         let env_pkgs = std::env::var("DOOMSCROLL_PACKAGES").ok();
         let raw_pkgs = query
             .packages
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env_pkgs.as_deref().filter(|s| !s.trim().is_empty()));
+            .filter(|s| !s.trim().is_empty());
 
-        let packages = match raw_pkgs {
-            Some(list) => list
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => DEFAULT_FEED_PACKAGES
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
+        let packages = if let Some(q) = raw_pkgs {
+            parse_packages_list(q)
+        } else if let Some(s) = &saved {
+            s.packages.clone()
+        } else if let Some(env_list) = env_pkgs.as_deref().filter(|s| !s.trim().is_empty()) {
+            parse_packages_list(env_list)
+        } else {
+            defaults.packages
         };
 
         let env_thresh = std::env::var("DOOMSCROLL_THRESHOLD_MINS")
@@ -68,8 +90,9 @@ impl DoomscrollConfig {
             .and_then(|v| v.trim().parse::<i64>().ok());
         let threshold_mins = query
             .threshold_mins
+            .or_else(|| saved.as_ref().map(|s| s.threshold_mins))
             .or(env_thresh)
-            .unwrap_or(DEFAULT_DOOMSCROLL_THRESHOLD_MINS)
+            .unwrap_or(defaults.threshold_mins)
             .clamp(1, 720);
 
         Self {
@@ -77,6 +100,72 @@ impl DoomscrollConfig {
             threshold_mins,
         }
     }
+}
+
+pub async fn load_saved_config(pool: &SqlitePool) -> Result<Option<DoomscrollConfig>, sqlx::Error> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT packages, threshold_mins FROM doomscroll_config WHERE id = 1;",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|(pkgs, threshold_mins)| DoomscrollConfig {
+        packages: parse_packages_list(&pkgs),
+        threshold_mins: threshold_mins.clamp(1, 720),
+    }))
+}
+
+pub async fn load_effective_config(pool: &SqlitePool) -> Result<DoomscrollConfig, sqlx::Error> {
+    let saved = load_saved_config(pool).await?;
+    Ok(DoomscrollConfig::resolve_with_saved(
+        saved,
+        &DoomscrollQuery::default(),
+    ))
+}
+
+pub async fn save_config(
+    pool: &SqlitePool,
+    raw_packages: Option<&str>,
+    threshold_mins: Option<i64>,
+) -> Result<DoomscrollConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let current = load_effective_config(pool).await?;
+    let next_packages = match raw_packages {
+        Some(raw) => {
+            let parsed = parse_packages_list(raw);
+            if parsed.is_empty() {
+                return Err("packages list must include at least one package name".into());
+            }
+            for p in &parsed {
+                if p.contains('\\') || p.contains('/') || p.contains("://") || p.contains(' ') {
+                    return Err(format!("invalid package identifier '{p}'").into());
+                }
+            }
+            parsed
+        }
+        None => current.packages,
+    };
+    let next_thresh = threshold_mins.unwrap_or(current.threshold_mins).clamp(1, 720);
+    let csv = next_packages.join(",");
+    let now = devices::now_utc_ms();
+
+    sqlx::query(
+        "INSERT INTO doomscroll_config (id, packages, threshold_mins, updated_at_utc_ms)
+         VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            packages = excluded.packages,
+            threshold_mins = excluded.threshold_mins,
+            updated_at_utc_ms = excluded.updated_at_utc_ms;",
+    )
+    .bind(&csv)
+    .bind(next_thresh)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    Ok(DoomscrollConfig {
+        packages: next_packages,
+        threshold_mins: next_thresh,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,7 +207,8 @@ pub async fn detect_doomscroll_sessions(
     pool: &SqlitePool,
     filter: &DoomscrollQuery,
 ) -> Result<(DoomscrollConfig, Vec<DoomscrollSession>), sqlx::Error> {
-    let cfg = DoomscrollConfig::resolve(filter);
+    let saved = load_saved_config(pool).await?;
+    let cfg = DoomscrollConfig::resolve_with_saved(saved, filter);
     let threshold_ms = cfg.threshold_mins * 60_000;
 
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
@@ -400,6 +490,19 @@ mod tests {
         .unwrap();
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0].active_duration_secs, 30 * 60);
+
+        // Saving config in SQLite updates detection immediately without env vars or restart:
+        let saved = save_config(&pool, Some("com.termux"), Some(15))
+            .await
+            .unwrap();
+        assert_eq!(saved.threshold_mins, 15);
+        let (eff_cfg, eff_sessions) = detect_doomscroll_sessions(&pool, &DoomscrollQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(eff_cfg.threshold_mins, 15);
+        assert_eq!(eff_cfg.packages, vec!["com.termux".to_owned()]);
+        assert_eq!(eff_sessions.len(), 1);
+        assert_eq!(eff_sessions[0].packages[0].package, "com.termux");
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

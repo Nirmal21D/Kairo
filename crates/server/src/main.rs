@@ -112,6 +112,26 @@ enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// View or update persisted doomscroll rules (feed packages and threshold).
+    Doomscroll {
+        #[command(subcommand)]
+        action: DoomscrollAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoomscrollAction {
+    /// Print the active doomscroll package list and minute threshold.
+    Get,
+    /// Save a new doomscroll package list and/or threshold to SQLite (takes effect immediately).
+    Set {
+        /// Comma-separated feed app packages.
+        #[arg(long)]
+        packages: Option<String>,
+        /// Minimum continuous duration in minutes (1..720).
+        #[arg(long)]
+        threshold_mins: Option<i64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -154,6 +174,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
     Router::new()
         .route("/", get(dashboard::index))
         .route("/partials/events", get(dashboard::events_partial))
+        .route("/settings/doomscroll", post(dashboard::update_doomscroll_settings))
         .route("/static/htmx.min.js", get(dashboard::htmx_js))
         .route("/health", get(health))
         .route(
@@ -367,6 +388,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 rep.target_exe
             );
         }
+        Some(Command::Doomscroll { action }) => match action {
+            DoomscrollAction::Get => {
+                let pool = db::open_readonly_pool(&cli.db_path).await?;
+                let cfg = doomscroll::load_effective_config(&pool).await?;
+                println!("threshold_mins: {}", cfg.threshold_mins);
+                println!("packages:       {}", cfg.packages.join(", "));
+            }
+            DoomscrollAction::Set {
+                packages,
+                threshold_mins,
+            } => {
+                if packages.is_none() && threshold_mins.is_none() {
+                    return Err("pass at least --packages or --threshold-mins".into());
+                }
+                let pool = db::open_pool(&cli.db_path).await?;
+                let cfg =
+                    doomscroll::save_config(&pool, packages.as_deref(), threshold_mins).await?;
+                println!("Saved doomscroll settings (takes effect immediately without restart):");
+                println!("  threshold_mins: {}", cfg.threshold_mins);
+                println!("  packages:       {}", cfg.packages.join(", "));
+            }
+        },
     }
 
     Ok(())
