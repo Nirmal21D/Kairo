@@ -3,6 +3,9 @@
 > [!CAUTION]
 > **Store your `restic` repository password in a password manager** (and optionally an offline backup). If you lose the repository password, encrypted backups cannot be recovered.
 
+> [!NOTE]
+> **Historical backups are immutable:** Running `telemetry-server purge-app <exe>` only redacts or deletes records in the live `telemetry.db`. Prior `restic` snapshots (and any local staging `telemetry-snapshot.db`) still contain earlier data until they are pruned (`restic forget --prune`) or the repository is recreated.
+
 ## Why we never copy the live `.db` file directly
 
 The hub runs SQLite in **WAL mode** (`journal_mode = WAL`). While `telemetry-server` is running, recent committed transactions live in the `-wal` sidecar file until a checkpoint merges them back into the main `.db` file. Copying `.db` directly while the server is running can produce an incomplete or corrupt backup.

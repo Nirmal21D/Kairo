@@ -208,7 +208,7 @@ Unregister-ScheduledTask -TaskName "PersonalTelemetryHubServer" -Confirm:$false
 ### Pause & Resume Collection Without Stopping the Agent
 While `%LOCALAPPDATA%\PersonalTelemetryHub\agent.pause` (or `--pause-file <path>`) exists, `telemetry-agent` closes any open session (`closed_reason: "pause"`), emits `agent_stop` (`reason: "paused"`), and stops sampling apps/CPU/processes until the file is deleted:
 ```powershell
-# Pause all laptop collection immediately (coverage counts this as "agent not running")
+# Pause all laptop collection immediately (shown in coverage as its own "paused" category)
 New-Item -ItemType File -Path "$env:LOCALAPPDATA\PersonalTelemetryHub\agent.pause" -Force | Out-Null
 
 # Resume collection (emits agent_start with reason "resumed")
@@ -226,6 +226,24 @@ Bitwarden.exe
 - **Complete omission (`--ignore-mode omit` or `TELEMETRY_IGNORE_MODE=omit`):** records no `app_focus` event for ignored apps and strips them from `top_processes`.
 - You can also pass comma-separated names via `--ignore-apps` (`TELEMETRY_IGNORE_APPS`).
 - Note: `slowdown` detection is automatically suppressed for **60 seconds** after a `resume` event so wake CPU spikes are not mislabeled as slowdowns.
+
+### Purging or Redacting an App Already in History (`purge-app`)
+To redact (or delete) an app already stored in the database across both `events`, `raw_events`, and `event_rollups`:
+```powershell
+$srv = "$env:LOCALAPPDATA\PersonalTelemetryHub\bin\telemetry-server.exe"
+$db  = "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry.db"
+
+# 1. Preview exact row counts without modifying telemetry.db
+& $srv --db-path $db purge-app KeePassXC.exe --dry-run
+
+# 2. Redact matching references to "(private)" (default, keeps durations intact)
+& $srv --db-path $db purge-app KeePassXC.exe
+
+# Or permanently delete matching app_focus rows and strip from top_processes:
+# & $srv --db-path $db purge-app KeePassXC.exe --delete
+```
+> [!WARNING]
+> `purge-app` only updates your live `telemetry.db`. **Existing backups (`restic` snapshots and any `telemetry-snapshot.db` staging copies) still contain the unpurged app data** until older snapshots expire/prune or you recreate the backup repository from the purged DB.
 
 ---
 

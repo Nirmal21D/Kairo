@@ -5,6 +5,7 @@ mod db;
 mod devices;
 mod ingest;
 mod listenbrainz;
+mod purge;
 mod queries;
 mod rollups;
 
@@ -98,6 +99,17 @@ enum Command {
         /// Filter explanation to a specific local day (YYYY-MM-DD).
         #[arg(long)]
         day: Option<String>,
+    },
+    /// Redact (default) or delete all stored events referencing an executable name.
+    PurgeApp {
+        /// Executable name to purge (case-insensitive, e.g. KeePassXC.exe).
+        exe: String,
+        /// Delete matching app_focus/screen_session rows and strip top_processes instead of redacting to "(private)".
+        #[arg(long, default_value_t = false)]
+        delete: bool,
+        /// Show exact counts of what would change without modifying the database.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -314,6 +326,45 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 println!("Rebuilt {rows} daily coverage rows from events.");
             }
         }
+        Some(Command::PurgeApp {
+            exe,
+            delete,
+            dry_run,
+        }) => {
+            let mode = if delete {
+                purge::PurgeMode::Delete
+            } else {
+                purge::PurgeMode::Redact
+            };
+            let pool = if dry_run {
+                db::open_readonly_pool(&cli.db_path).await?
+            } else {
+                db::open_pool(&cli.db_path).await?
+            };
+            let rep = purge::purge_app(&pool, &exe, mode, dry_run).await?;
+            let action_label = if dry_run {
+                if delete {
+                    "DRY RUN (would delete)"
+                } else {
+                    "DRY RUN (would redact to \"(private)\")"
+                }
+            } else if delete {
+                "Deleted"
+            } else {
+                "Redacted to \"(private)\""
+            };
+            println!("{action_label} for executable '{}':", rep.target_exe);
+            println!("  events (app_focus/screen_session): {}", rep.events_app_rows);
+            println!("  events (system_sample top_processes): {}", rep.events_sample_rows);
+            println!("  raw_events (app payloads):            {}", rep.raw_events_app_rows);
+            println!("  raw_events (sample top_processes):    {}", rep.raw_events_sample_rows);
+            println!("  event_rollups (subject rows):         {}", rep.rollup_rows);
+            println!();
+            println!(
+                "Note: Existing backups/snapshots (such as restic archives or telemetry-snapshot.db copies) still contain unpurged copies of '{}' until pruned or recreated.",
+                rep.target_exe
+            );
+        }
     }
 
     Ok(())
@@ -345,11 +396,13 @@ fn print_coverage_explanation(reports: &[coverage::ExplainedDayCoverage]) {
             rep.summary.event_count,
         );
         println!(
-            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | agent not running={}s ({}) | pending={}s ({}) | missing={}s ({})",
+            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | paused={}s ({}) | agent not running={}s ({}) | pending={}s ({}) | missing={}s ({})",
             rep.summary.observed_secs,
             dashboard::format_duration(rep.summary.observed_secs * 1000),
             rep.summary.asleep_secs,
             dashboard::format_duration(rep.summary.asleep_secs * 1000),
+            rep.summary.paused_secs,
+            dashboard::format_duration(rep.summary.paused_secs * 1000),
             rep.summary.agent_stopped_secs,
             dashboard::format_duration(rep.summary.agent_stopped_secs * 1000),
             rep.pending_secs,
