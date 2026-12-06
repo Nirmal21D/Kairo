@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -15,19 +15,25 @@ pub const DEFAULT_API_URL: &str = "https://api.listenbrainz.org";
 pub const DEFAULT_POLL_SECS: u64 = 300;
 pub const DEFAULT_TZ_OFFSET_SECS: i32 = 19800; // IST (+05:30)
 pub const DEFAULT_OVERLAP_SECS: i64 = 86_400; // 24 hours for delayed offline scrobbles
+pub const MIN_CHALLENGE_BACKOFF_SECS: u64 = 1800; // 30 minutes minimum on HTML/bot-check blocks
+pub const MAX_CHALLENGE_BACKOFF_SECS: u64 = 86_400; // 24 hours cap
 const PAGE_COUNT: usize = 100;
 const MAX_RETRIES: usize = 3;
+const SNIPPET_MAX_CHARS: usize = 200;
 
 /// Runtime configuration for the ListenBrainz pull connector.
 #[derive(Clone)]
 pub struct ListenBrainzConfig {
     pub username: String,
-    pub token: Option<String>,
+    pub token: String,
+    pub contact: String,
     pub api_url: String,
     pub poll_interval: Duration,
     pub tz_offset_secs: i32,
     pub overlap_secs: i64,
     pub base_backoff: Duration,
+    pub min_challenge_backoff: Duration,
+    pub max_challenge_backoff: Duration,
     pub inter_page_delay: Duration,
 }
 
@@ -36,10 +42,8 @@ impl fmt::Debug for ListenBrainzConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ListenBrainzConfig")
             .field("username", &self.username)
-            .field(
-                "token",
-                &self.token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("token", &"[REDACTED]")
+            .field("contact", &self.contact)
             .field("api_url", &self.api_url)
             .field("poll_interval", &self.poll_interval)
             .field("tz_offset_secs", &self.tz_offset_secs)
@@ -49,7 +53,18 @@ impl fmt::Debug for ListenBrainzConfig {
 }
 
 impl ListenBrainzConfig {
-    /// Reads configuration from environment variables. Returns `None` if `LISTENBRAINZ_USER` is unset/empty.
+    /// Descriptive User-Agent sent on every ListenBrainz API request.
+    pub fn user_agent(&self) -> String {
+        format!(
+            "PersonalTelemetryHub/{} (personal project; contact: {})",
+            env!("CARGO_PKG_VERSION"),
+            self.contact
+        )
+    }
+
+    /// Reads configuration from environment variables.
+    /// Returns `Ok(None)` if `LISTENBRAINZ_USER` is unset/empty.
+    /// Returns `Err` if `LISTENBRAINZ_USER` is set without `LISTENBRAINZ_TOKEN`.
     pub fn from_env() -> Result<Option<Self>, String> {
         let Ok(raw_user) = std::env::var("LISTENBRAINZ_USER") else {
             return Ok(None);
@@ -62,7 +77,16 @@ impl ListenBrainzConfig {
         let token = std::env::var("LISTENBRAINZ_TOKEN")
             .ok()
             .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty());
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                "LISTENBRAINZ_TOKEN is required when LISTENBRAINZ_USER is set (set it in your environment, never in the repo)".to_owned()
+            })?;
+
+        let contact = std::env::var("LISTENBRAINZ_CONTACT")
+            .ok()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "unconfigured".to_owned());
 
         let api_url = std::env::var("LISTENBRAINZ_API_URL")
             .ok()
@@ -97,11 +121,14 @@ impl ListenBrainzConfig {
         Ok(Some(Self {
             username,
             token,
+            contact,
             api_url,
             poll_interval: Duration::from_secs(poll_secs.max(10)),
             tz_offset_secs,
             overlap_secs: overlap_secs.max(0),
             base_backoff: Duration::from_secs(2),
+            min_challenge_backoff: Duration::from_secs(MIN_CHALLENGE_BACKOFF_SECS),
+            max_challenge_backoff: Duration::from_secs(MAX_CHALLENGE_BACKOFF_SECS),
             inter_page_delay: Duration::from_millis(350),
         }))
     }
@@ -133,6 +160,23 @@ pub struct PollSummary {
     pub backfill_done: bool,
 }
 
+/// Distinguishes bot-check challenge responses (requiring hard backoff) from transient failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    BlockedChallenge(String),
+    Transient(String),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BlockedChallenge(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
 #[derive(Debug)]
 struct ParsedListen {
     listened_at: i64,
@@ -140,6 +184,24 @@ struct ParsedListen {
     duration_ms: Option<i64>,
     metadata: Map<String, Value>,
     raw_json: String,
+}
+
+/// Computes the next sleep duration before polling again.
+/// Challenge blocks trigger exponential backoff starting at `min_challenge_backoff` (>= 30m).
+pub fn next_poll_delay(
+    base_interval: Duration,
+    min_challenge_backoff: Duration,
+    max_challenge_backoff: Duration,
+    consecutive_challenge_blocks: u32,
+) -> Duration {
+    if consecutive_challenge_blocks == 0 {
+        return base_interval;
+    }
+    let shift = consecutive_challenge_blocks.saturating_sub(1).min(16);
+    let factor = 1u32 << shift;
+    min_challenge_backoff
+        .saturating_mul(factor)
+        .min(max_challenge_backoff)
 }
 
 /// Spawns the background polling task until `shutdown` signals `true`.
@@ -150,7 +212,7 @@ pub fn spawn_poller(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = Client::builder()
-            .user_agent("personal-telemetry-hub/0.1")
+            .user_agent(config.user_agent())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("failed to build reqwest client");
@@ -158,43 +220,70 @@ pub fn spawn_poller(
         tracing::info!(
             user = %config.username,
             api_url = %config.api_url,
+            user_agent = %config.user_agent(),
             poll_secs = config.poll_interval.as_secs(),
             tz_offset_secs = config.tz_offset_secs,
-            has_token = config.token.is_some(),
             "starting ListenBrainz poller"
         );
 
-        let mut ticker = tokio::time::interval(config.poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut consecutive_challenge_blocks: u32 = 0;
 
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    match sync_once(&pool, &client, &config).await {
-                        Ok(summary) => {
-                            tracing::info!(
-                                pages = summary.pages_fetched,
-                                accepted = summary.accepted,
-                                duplicates = summary.duplicates,
-                                skipped_malformed = summary.skipped_malformed,
-                                backfill_done = summary.backfill_done,
-                                "ListenBrainz sync completed"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "ListenBrainz sync failed");
-                        }
-                    }
+            match sync_once(&pool, &client, &config).await {
+                Ok(summary) => {
+                    consecutive_challenge_blocks = 0;
+                    tracing::info!(
+                        pages = summary.pages_fetched,
+                        accepted = summary.accepted,
+                        duplicates = summary.duplicates,
+                        skipped_malformed = summary.skipped_malformed,
+                        backfill_done = summary.backfill_done,
+                        "ListenBrainz sync completed"
+                    );
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        tracing::info!("ListenBrainz poller shutting down");
+                Err(SyncError::BlockedChallenge(msg)) => {
+                    consecutive_challenge_blocks = consecutive_challenge_blocks.saturating_add(1);
+                    let wait = next_poll_delay(
+                        config.poll_interval,
+                        config.min_challenge_backoff,
+                        config.max_challenge_backoff,
+                        consecutive_challenge_blocks,
+                    );
+                    tracing::warn!(
+                        error = %msg,
+                        consecutive_blocks = consecutive_challenge_blocks,
+                        backoff_secs = wait.as_secs(),
+                        "ListenBrainz blocked by challenge page; backing off hard"
+                    );
+                    if wait_or_shutdown(wait, &mut shutdown).await {
                         break;
                     }
+                    continue;
                 }
+                Err(SyncError::Transient(msg)) => {
+                    tracing::error!(error = %msg, "ListenBrainz sync failed");
+                }
+            }
+
+            if wait_or_shutdown(config.poll_interval, &mut shutdown).await {
+                break;
             }
         }
     })
+}
+
+async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                tracing::info!("ListenBrainz poller shutting down");
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Runs one full backfill or catch-up sweep, persisting cursor progress after every page.
@@ -202,11 +291,11 @@ pub async fn sync_once(
     pool: &SqlitePool,
     client: &Client,
     config: &ListenBrainzConfig,
-) -> Result<PollSummary, String> {
+) -> Result<PollSummary, SyncError> {
     let run_started_ms = devices::now_utc_ms();
     record_run_start(pool, run_started_ms)
         .await
-        .map_err(|e| format!("failed to update connector_state start: {e}"))?;
+        .map_err(|e| SyncError::Transient(format!("failed to update connector_state start: {e}")))?;
 
     let res = run_sync_pages(pool, client, config).await;
     let finished_ms = devices::now_utc_ms();
@@ -217,8 +306,9 @@ pub async fn sync_once(
                 tracing::warn!(error = %e, "failed to record connector_state success");
             }
         }
-        Err(err_msg) => {
-            if let Err(e) = record_run_error(pool, finished_ms, err_msg).await {
+        Err(err) => {
+            let err_msg = err.to_string();
+            if let Err(e) = record_run_error(pool, finished_ms, &err_msg).await {
                 tracing::warn!(error = %e, "failed to record connector_state error");
             }
         }
@@ -231,10 +321,10 @@ async fn run_sync_pages(
     pool: &SqlitePool,
     client: &Client,
     config: &ListenBrainzConfig,
-) -> Result<PollSummary, String> {
+) -> Result<PollSummary, SyncError> {
     let state = load_state(pool)
         .await
-        .map_err(|e| format!("failed to load connector_state: {e}"))?;
+        .map_err(|e| SyncError::Transient(format!("failed to load connector_state: {e}")))?;
     let mut backfill_done = state.backfill_done == 1;
     let mut cursor: ListenBrainzCursor = state
         .cursor
@@ -264,7 +354,7 @@ async fn run_sync_pages(
             finalize_sweep(&mut cursor, &mut backfill_done);
             save_progress(pool, &cursor, backfill_done, devices::now_utc_ms())
                 .await
-                .map_err(|e| format!("failed to save final cursor: {e}"))?;
+                .map_err(|e| SyncError::Transient(format!("failed to save final cursor: {e}")))?;
             summary.backfill_done = backfill_done;
             break;
         }
@@ -317,7 +407,9 @@ async fn run_sync_pages(
         let (page_acc, page_dup) =
             persist_page_and_cursor(pool, &valid_listens, &cursor, backfill_done, config.tz_offset_secs)
                 .await
-                .map_err(|e| format!("failed to persist ListenBrainz page: {e}"))?;
+                .map_err(|e| {
+                    SyncError::Transient(format!("failed to persist ListenBrainz page: {e}"))
+                })?;
 
         summary.accepted += page_acc;
         summary.duplicates += page_dup;
@@ -347,66 +439,125 @@ async fn fetch_page_with_retry(
     client: &Client,
     config: &ListenBrainzConfig,
     max_ts: Option<i64>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, SyncError> {
     let url = format!("{}/1/user/{}/listens", config.api_url, config.username);
 
     for attempt in 0..=MAX_RETRIES {
-        let mut req = client.get(&url).query(&[("count", PAGE_COUNT)]);
+        let mut req = client
+            .get(&url)
+            .header(header::USER_AGENT, config.user_agent())
+            .header(header::AUTHORIZATION, format!("Token {}", config.token))
+            .query(&[("count", PAGE_COUNT)]);
         if let Some(ts) = max_ts {
             req = req.query(&[("max_ts", ts)]);
         }
-        if let Some(tok) = &config.token {
-            req = req.header(reqwest::header::AUTHORIZATION, format!("Token {tok}"));
-        }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("ListenBrainz HTTP request error: {}", e.without_url()))?;
+        let resp = req.send().await.map_err(|e| {
+            SyncError::Transient(format!(
+                "ListenBrainz HTTP request error: {}",
+                e.without_url()
+            ))
+        })?;
 
         let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             if attempt == MAX_RETRIES {
-                return Err(format!(
+                return Err(SyncError::Transient(format!(
                     "ListenBrainz HTTP {status} after {} retries",
                     MAX_RETRIES + 1
-                ));
+                )));
             }
             let wait = retry_delay(resp.headers(), config.base_backoff, attempt);
-            tracing::warn!(%status, attempt, wait_ms = wait.as_millis() as u64, "backing off ListenBrainz poll");
+            tracing::warn!(
+                status = status.as_u16(),
+                attempt,
+                wait_ms = wait.as_millis() as u64,
+                "backing off ListenBrainz poll"
+            );
             tokio::time::sleep(wait).await;
             continue;
         }
 
-        if !status.is_success() {
-            return Err(format!("ListenBrainz HTTP {status}"));
+        let body_text = resp.text().await.map_err(|e| {
+            SyncError::Transient(format!(
+                "failed reading ListenBrainz response body: {}",
+                e.without_url()
+            ))
+        })?;
+
+        let looks_like_html =
+            content_type.contains("text/html") || body_text.trim_start().starts_with('<');
+        let is_json_ct = content_type.is_empty()
+            || content_type.contains("application/json")
+            || content_type.contains("+json");
+
+        if looks_like_html || !is_json_ct {
+            let snippet = sanitize_snippet(&body_text, SNIPPET_MAX_CHARS);
+            tracing::warn!(
+                status = status.as_u16(),
+                snippet = %snippet,
+                "ListenBrainz returned non-JSON/HTML response"
+            );
+            let reason = if looks_like_html {
+                "blocked by a bot-check challenge page (HTML response)".to_owned()
+            } else {
+                format!("unexpected non-JSON response (HTTP {})", status.as_u16())
+            };
+            return Err(SyncError::BlockedChallenge(reason));
         }
 
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid ListenBrainz JSON response: {e}"))?;
+        if !status.is_success() {
+            return Err(SyncError::Transient(format!("ListenBrainz HTTP {status}")));
+        }
+
+        let body: Value = serde_json::from_str(&body_text).map_err(|e| {
+            let snippet = sanitize_snippet(&body_text, SNIPPET_MAX_CHARS);
+            tracing::warn!(
+                status = status.as_u16(),
+                snippet = %snippet,
+                "failed to decode ListenBrainz JSON response"
+            );
+            SyncError::Transient(format!("invalid ListenBrainz JSON response: {e}"))
+        })?;
 
         let listens = body
             .get("payload")
             .and_then(|p| p.get("listens"))
             .and_then(Value::as_array)
-            .ok_or_else(|| "ListenBrainz response missing payload.listens array".to_owned())?;
+            .ok_or_else(|| {
+                SyncError::Transient("ListenBrainz response missing payload.listens array".to_owned())
+            })?;
 
         return Ok(listens.clone());
     }
 
-    Err("exhausted ListenBrainz retries".to_owned())
+    Err(SyncError::Transient("exhausted ListenBrainz retries".to_owned()))
+}
+
+fn sanitize_snippet(raw: &str, max_chars: usize) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 fn retry_delay(
-    headers: &reqwest::header::HeaderMap,
+    headers: &header::HeaderMap,
     base_backoff: Duration,
     attempt: usize,
 ) -> Duration {
     let header_secs = headers
         .get("x-ratelimit-reset-in")
-        .or_else(|| headers.get(reqwest::header::RETRY_AFTER))
+        .or_else(|| headers.get(header::RETRY_AFTER))
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
@@ -726,7 +877,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use axum::{
-        Json, Router,
+        Router,
         extract::{Path, Query, State},
         http::HeaderMap,
         response::IntoResponse,
@@ -744,11 +895,16 @@ mod tests {
     }
 
     type MockHandler = Arc<
-        Mutex<Box<dyn FnMut(Option<i64>, usize, &HeaderMap) -> (StatusCode, Vec<(String, String)>, Value) + Send>>,
+        Mutex<
+            Box<
+                dyn FnMut(Option<i64>, usize, &HeaderMap) -> (StatusCode, Vec<(String, String)>, String)
+                    + Send,
+            >,
+        >,
     >;
 
     async fn spawn_mock_lb(
-        handler: impl FnMut(Option<i64>, usize, &HeaderMap) -> (StatusCode, Vec<(String, String)>, Value)
+        handler: impl FnMut(Option<i64>, usize, &HeaderMap) -> (StatusCode, Vec<(String, String)>, String)
             + Send
             + 'static,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -765,11 +921,15 @@ mod tests {
                             let mut guard = h.lock().unwrap();
                             guard(q.max_ts, q.count.unwrap_or(100), &headers)
                         };
-                        let mut res = (status, Json(body)).into_response();
+                        let mut res = (status, body).into_response();
+                        res.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            header::HeaderValue::from_static("application/json"),
+                        );
                         for (k, v) in resp_headers {
                             if let (Ok(name), Ok(val)) = (
-                                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-                                reqwest::header::HeaderValue::from_str(&v),
+                                header::HeaderName::from_bytes(k.as_bytes()),
+                                header::HeaderValue::from_str(&v),
                             ) {
                                 res.headers_mut().insert(name, val);
                             }
@@ -809,15 +969,18 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
-    fn test_config(api_url: String, token: Option<&str>) -> ListenBrainzConfig {
+    fn test_config(api_url: String, token: &str) -> ListenBrainzConfig {
         ListenBrainzConfig {
             username: "Nirmal21".to_owned(),
-            token: token.map(str::to_owned),
+            token: token.to_owned(),
+            contact: "test@example.invalid".to_owned(),
             api_url,
             poll_interval: Duration::from_secs(300),
             tz_offset_secs: DEFAULT_TZ_OFFSET_SECS,
             overlap_secs: 86_400,
             base_backoff: Duration::from_millis(5),
+            min_challenge_backoff: Duration::from_secs(MIN_CHALLENGE_BACKOFF_SECS),
+            max_challenge_backoff: Duration::from_secs(MAX_CHALLENGE_BACKOFF_SECS),
             inter_page_delay: Duration::ZERO,
         }
     }
@@ -841,11 +1004,28 @@ mod tests {
         obj
     }
 
+    #[derive(Clone)]
+    struct LogBufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBufWriter {
+        type Writer = LogBufWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     #[tokio::test]
     async fn backfill_resumes_after_interruption() {
         let (pool, path) = setup_test_db("backfill_resume").await;
 
-        // 120 listens: timestamps 1200 down to 1081 (2 pages since PAGE_COUNT=100).
         let all_listens: Vec<Value> = (1081..=1200)
             .rev()
             .map(|ts| make_listen(ts, Some(&format!("msid-{ts}")), &format!("Track {ts}"), "Artist"))
@@ -855,12 +1035,26 @@ mod tests {
         let call_num_clone = call_num.clone();
         let listens_clone = all_listens.clone();
 
-        let (api_url, server_handle) = spawn_mock_lb(move |max_ts, count, _headers| {
+        let (api_url, server_handle) = spawn_mock_lb(move |max_ts, count, headers| {
+            let ua = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ua.starts_with("PersonalTelemetryHub/"));
+            assert!(ua.contains("contact: test@example.invalid"));
+            assert_eq!(
+                headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                Some("Token tok-1")
+            );
+
             let mut n = call_num_clone.lock().unwrap();
             *n += 1;
-            // Fail the 2nd HTTP call (first attempt at page 2) with 500 to simulate interruption.
             if *n >= 2 && *n <= 5 {
-                return (StatusCode::INTERNAL_SERVER_ERROR, vec![], json!({"error": "boom"}));
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    vec![],
+                    json!({"error": "boom"}).to_string(),
+                );
             }
             let filtered: Vec<Value> = listens_clone
                 .iter()
@@ -871,16 +1065,19 @@ mod tests {
                 .take(count)
                 .cloned()
                 .collect();
-            (StatusCode::OK, vec![], json!({ "payload": { "listens": filtered } }))
+            (
+                StatusCode::OK,
+                vec![],
+                json!({ "payload": { "listens": filtered } }).to_string(),
+            )
         })
         .await;
 
         let client = Client::new();
-        let cfg = test_config(api_url, Some("tok-1"));
+        let cfg = test_config(api_url, "tok-1");
 
-        // Run 1: page 1 (100 items) commits, page 2 fails -> error saved, backfill_done stays 0.
         let err = sync_once(&pool, &client, &cfg).await.unwrap_err();
-        assert!(err.contains("500"));
+        assert!(matches!(err, SyncError::Transient(_)));
 
         let (ev_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events;")
             .fetch_one(&pool)
@@ -894,7 +1091,6 @@ mod tests {
             serde_json::from_str(state.cursor.as_deref().unwrap()).unwrap();
         assert_eq!(saved_cursor.page_max_ts, Some(1101));
 
-        // Run 2: resumes directly from page_max_ts=1101 and finishes remaining 20 listens.
         let summary = sync_once(&pool, &client, &cfg).await.unwrap();
         assert_eq!(summary.accepted, 20);
         assert_eq!(summary.duplicates, 0);
@@ -921,8 +1117,6 @@ mod tests {
     async fn duplicate_listens_and_24h_overlap_catch_delayed_scrobbles_and_paginate() {
         let (pool, path) = setup_test_db("overlap_and_dupes").await;
 
-        // Seed initial state: backfill_done=1 with newest_ts=100_000.
-        // Overlap cutoff = 100_000 - 86_400 = 13_600.
         save_progress(
             &pool,
             &ListenBrainzCursor {
@@ -936,8 +1130,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Delayed offline scrobble at ts=95_000 (inside 24h overlap) + 110 new listens (100_001..=100_110)
-        // forcing steady-state catch-up to paginate across 2 pages!
         let mut all: Vec<Value> = (100_001..=100_110)
             .rev()
             .map(|ts| make_listen(ts, Some(&format!("m-{ts}")), &format!("New {ts}"), "Artist"))
@@ -956,25 +1148,26 @@ mod tests {
                 .take(count)
                 .cloned()
                 .collect();
-            (StatusCode::OK, vec![], json!({ "payload": { "listens": filtered } }))
+            (
+                StatusCode::OK,
+                vec![],
+                json!({ "payload": { "listens": filtered } }).to_string(),
+            )
         })
         .await;
 
         let client = Client::new();
-        let cfg = test_config(api_url, None);
+        let cfg = test_config(api_url, "tok-overlap");
 
-        // First catch-up sweep: fetches page 1 (100 items) + page 2 (12 items, crosses cutoff 13_600).
         let s1 = sync_once(&pool, &client, &cfg).await.unwrap();
         assert_eq!(s1.pages_fetched, 2);
         assert_eq!(s1.accepted, 112);
         assert_eq!(s1.duplicates, 0);
 
-        // Re-running immediately deduplicates all 112 listens.
         let s2 = sync_once(&pool, &client, &cfg).await.unwrap();
         assert_eq!(s2.accepted, 0);
         assert_eq!(s2.duplicates, 112);
 
-        // Verify IST default tz_offset_secs = 19800 was applied.
         let (tz,): (i32,) = sqlx::query_as("SELECT tz_offset_secs FROM events LIMIT 1;")
             .fetch_one(&pool)
             .await
@@ -998,7 +1191,7 @@ mod tests {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     vec![("x-ratelimit-reset-in".to_owned(), "0".to_owned())],
-                    json!({"error": "slow down"}),
+                    json!({"error": "slow down"}).to_string(),
                 );
             }
             (
@@ -1008,13 +1201,14 @@ mod tests {
                     "payload": {
                         "listens": [make_listen(5000, Some("msid-ok"), "Recovered Song", "Artist")]
                     }
-                }),
+                })
+                .to_string(),
             )
         })
         .await;
 
         let client = Client::new();
-        let cfg = test_config(api_url, None);
+        let cfg = test_config(api_url, "tok-429");
         let summary = sync_once(&pool, &client, &cfg).await.unwrap();
         assert_eq!(summary.accepted, 1);
         assert_eq!(*calls.lock().unwrap(), 3);
@@ -1028,30 +1222,35 @@ mod tests {
         let (pool, path) = setup_test_db("msid_and_malformed").await;
 
         let page = vec![
-            // Valid listen WITHOUT recording_msid -> uses deterministic SHA fallback external_id
             make_listen(2000, None, "No MSID Song", "Some Artist"),
-            // Malformed listen (missing track_name) -> skipped with warning, page still succeeds
             json!({
                 "listened_at": 1900,
                 "track_metadata": {
                     "artist_name": "Broken"
                 }
             }),
-            // Valid listen WITH recording_msid
             make_listen(1800, Some("msid-good"), "Good Song", "Good Artist"),
         ];
 
         let page_clone = page.clone();
         let (api_url, server_handle) = spawn_mock_lb(move |max_ts, _count, _headers| {
             if max_ts.is_some() {
-                return (StatusCode::OK, vec![], json!({ "payload": { "listens": [] } }));
+                return (
+                    StatusCode::OK,
+                    vec![],
+                    json!({ "payload": { "listens": [] } }).to_string(),
+                );
             }
-            (StatusCode::OK, vec![], json!({ "payload": { "listens": page_clone } }))
+            (
+                StatusCode::OK,
+                vec![],
+                json!({ "payload": { "listens": page_clone } }).to_string(),
+            )
         })
         .await;
 
         let client = Client::new();
-        let cfg = test_config(api_url, None);
+        let cfg = test_config(api_url, "tok-msid");
         let summary = sync_once(&pool, &client, &cfg).await.unwrap();
         assert_eq!(summary.accepted, 2);
         assert_eq!(summary.skipped_malformed, 1);
@@ -1069,29 +1268,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_never_appears_in_logs_even_on_errors_or_debug_formatting() {
-        #[derive(Clone)]
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
-            type Writer = BufWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
+    async fn html_challenge_page_sets_clear_error_logs_snippet_and_triggers_long_backoff() {
+        let secret = "super-secret-challenge-token";
+        let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBufWriter(log_buf.clone()))
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
 
+        let (pool, path) = setup_test_db("html_challenge").await;
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_clone = calls.clone();
+
+        let html_challenge = format!(
+            "<!doctype html><html><head><title>Verifying your browser</title></head><body>Please wait while we verify your browser... {}</body></html>",
+            "x".repeat(400)
+        );
+
+        let (api_url, server_handle) = spawn_mock_lb(move |_max_ts, _count, _headers| {
+            *calls_clone.lock().unwrap() += 1;
+            (
+                StatusCode::OK,
+                vec![("content-type".to_owned(), "text/html; charset=utf-8".to_owned())],
+                html_challenge.clone(),
+            )
+        })
+        .await;
+
+        let client = Client::new();
+        let cfg = test_config(api_url, secret);
+        let err = sync_once(&pool, &client, &cfg).await.unwrap_err();
+
+        // Must NOT retry in a tight loop on a challenge page.
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(
+            err,
+            SyncError::BlockedChallenge(
+                "blocked by a bot-check challenge page (HTML response)".to_owned()
+            )
+        );
+
+        // Verify connector_state.last_error records the clear blocked message.
+        let (last_error,): (Option<String>,) =
+            sqlx::query_as("SELECT last_error FROM connector_state WHERE connector = 'listenbrainz';")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            last_error.as_deref(),
+            Some("blocked by a bot-check challenge page (HTML response)")
+        );
+
+        // Verify exponential backoff >= 30 minutes on challenge blocks, resetting on 0.
+        assert_eq!(
+            next_poll_delay(
+                cfg.poll_interval,
+                cfg.min_challenge_backoff,
+                cfg.max_challenge_backoff,
+                0
+            ),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            next_poll_delay(
+                cfg.poll_interval,
+                cfg.min_challenge_backoff,
+                cfg.max_challenge_backoff,
+                1
+            ),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            next_poll_delay(
+                cfg.poll_interval,
+                cfg.min_challenge_backoff,
+                cfg.max_challenge_backoff,
+                2
+            ),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            next_poll_delay(
+                cfg.poll_interval,
+                cfg.min_challenge_backoff,
+                cfg.max_challenge_backoff,
+                3
+            ),
+            Duration::from_secs(7200)
+        );
+
+        // Logs must record status and short snippet, never the token or excessive HTML body.
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("status=200"));
+        assert!(logs.contains("Verifying your browser"));
+        assert!(!logs.contains(secret));
+
+        server_handle.abort();
+        cleanup_db(pool, path).await;
+    }
+
+    #[tokio::test]
+    async fn token_never_appears_in_logs_even_on_errors_or_debug_formatting() {
         let secret = "super-secret-lb-token-xyz";
         let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(BufWriter(log_buf.clone()))
+            .with_writer(LogBufWriter(log_buf.clone()))
             .with_ansi(false)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
@@ -1106,18 +1388,21 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             *seen_auth_clone.lock().unwrap() = auth;
-            (StatusCode::UNAUTHORIZED, vec![], json!({"error": "bad token"}))
+            (
+                StatusCode::UNAUTHORIZED,
+                vec![],
+                json!({"error": "bad token"}).to_string(),
+            )
         })
         .await;
 
-        let cfg = test_config(api_url, Some(secret));
+        let cfg = test_config(api_url, secret);
         tracing::info!(?cfg, "starting test sync");
 
         let client = Client::new();
         let err = sync_once(&pool, &client, &cfg).await.unwrap_err();
         tracing::error!(error = %err, "sync failed in test");
 
-        // Confirm header was actually sent to the server, while logs and DB error never contain the secret.
         assert_eq!(
             seen_auth.lock().unwrap().as_deref(),
             Some("Token super-secret-lb-token-xyz")
