@@ -71,8 +71,6 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    sourceSets["main"].res.srcDir(genNetSecTask.map { it.outputResDir })
-
     signingConfigs {
         if (keystoreProps.getProperty("storeFile")?.isNotBlank() == true) {
             create("release") {
@@ -112,6 +110,15 @@ android {
         unitTests {
             isIncludeAndroidResources = true
         }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(
+            genNetSecTask,
+            GenerateNetworkSecurityConfigTask::outputResDir,
+        )
     }
 }
 

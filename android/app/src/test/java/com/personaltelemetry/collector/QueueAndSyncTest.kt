@@ -1,5 +1,6 @@
 package com.personaltelemetry.collector
 
+import android.app.Application
 import android.content.Context
 import android.util.Base64
 import androidx.room.Room
@@ -24,8 +25,11 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.net.InetAddress
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class QueueAndSyncTest {
     private lateinit var context: Context
     private lateinit var db: QueueDatabase
@@ -48,7 +52,7 @@ class QueueAndSyncTest {
             .build()
         dao = db.queueDao()
         server = MockWebServer()
-        server.start()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
     }
 
     @After
@@ -69,7 +73,7 @@ class QueueAndSyncTest {
     @Test
     fun roomQueueEnqueuesMonotonicallyQuarantines400AndRetries5xx() = runTest {
         val settings = SettingsStore(context, testCipher)
-        settings.serverUrl = server.url("/").toString()
+        settings.serverUrl = "http://127.0.0.1:${server.port}"
         settings.setDeviceToken("pth_testtoken")
 
         val client = IngestClient(allowLoopbackForTests = true)
@@ -103,7 +107,7 @@ class QueueAndSyncTest {
         server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"path not allowed"}"""))
 
         val res = IngestSyncWorker.runSync(dao, settings, client)
-        assertEquals(ListenableWorker.Result.success(), res)
+        assertEquals("sync failed: ${settings.lastSyncStatus}", ListenableWorker.Result.success(), res)
         assertEquals(0, dao.pendingCount())
 
         // Enqueue seq 3, verify 5xx returns Result.retry() and preserves seq 3 safely in queue.
