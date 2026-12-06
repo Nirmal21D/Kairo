@@ -7,8 +7,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::queries::{
-    self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
+use crate::{
+    doomscroll::{self, DoomscrollQuery, DoomscrollResponse},
+    queries::{
+        self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
+    },
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +102,20 @@ pub async fn get_connectors(
     Ok(Json(ConnectorsResponse {
         count: connectors.len(),
         connectors,
+    }))
+}
+
+/// `GET /v1/doomscroll` — detects phone feed-app stretches crossing the configured threshold.
+pub async fn get_doomscroll(
+    State(pool): State<SqlitePool>,
+    Query(filter): Query<DoomscrollQuery>,
+) -> Result<Json<DoomscrollResponse>, ApiError> {
+    let (cfg, sessions) = doomscroll::detect_doomscroll_sessions(&pool, &filter).await?;
+    Ok(Json(DoomscrollResponse {
+        threshold_mins: cfg.threshold_mins,
+        packages: cfg.packages,
+        count: sessions.len(),
+        sessions,
     }))
 }
 
@@ -199,7 +216,10 @@ mod tests {
                 end_utc_ms: now - 1_000,
                 tz_offset_secs: 19800,
                 value: Some(1.0),
-                metadata: Map::new(),
+                metadata: serde_json::json!({"package": "org.mozilla.firefox"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
             }],
         })
         .unwrap();

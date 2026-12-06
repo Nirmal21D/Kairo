@@ -148,7 +148,7 @@ impl IngestEvent {
             return Err(format!("event seq {}: value must be finite", self.seq));
         }
 
-        validate_metadata_allowlist(self.seq, kind, &self.metadata)?;
+        validate_metadata_allowlist(self.seq, kind, self.value, &self.metadata)?;
         Ok(())
     }
 }
@@ -156,6 +156,7 @@ impl IngestEvent {
 fn validate_metadata_allowlist(
     seq: i64,
     kind: &str,
+    value: Option<f64>,
     metadata: &Map<String, Value>,
 ) -> Result<(), String> {
     let allowed: &[&str] = match kind {
@@ -173,7 +174,17 @@ fn validate_metadata_allowlist(
             "agent_cpu_pct",
             "agent_ram_mb",
         ],
-        "screen_session" => &["app", "package", "category", "duration_ms"],
+        "screen_session" => &[
+            "package",
+            "app",
+            "category",
+            "session_id",
+            "closed_reason",
+            "duration_ms",
+        ],
+        "screen_state" => &["state", "reason"],
+        "usage_checkpoint" => &["events_emitted", "sessions_emitted", "trigger"],
+        "steps" => &["origin_package", "granularity"],
         "listen" => &[
             "track_name",
             "artist_name",
@@ -282,17 +293,127 @@ fn validate_metadata_allowlist(
                         .ok_or_else(|| {
                             format!("event seq {seq}: top_processes[{idx}].name must be a non-empty string")
                         })?;
-                    if name.contains('\\') || name.contains('/') {
-                        return Err(format!(
-                            "event seq {seq}: top_processes[{idx}].name must be a process name only, not a path"
-                        ));
-                    }
+                    validate_name_no_path_or_url(seq, &format!("top_processes[{idx}].name"), name)?;
+                }
+            }
+        }
+        "screen_session" => {
+            let pkg = metadata
+                .get("package")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let app = metadata
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(ident) = pkg.or(app) else {
+                return Err(format!(
+                    "event seq {seq}: screen_session requires non-empty metadata.package or metadata.app"
+                ));
+            };
+            validate_name_no_path_or_url(seq, "screen_session package/app", ident)?;
+            if let Some(p) = pkg {
+                validate_name_no_path_or_url(seq, "metadata.package", p)?;
+            }
+            if let Some(a) = app {
+                validate_name_no_path_or_url(seq, "metadata.app", a)?;
+            }
+            if let Some(reason_val) = metadata.get("closed_reason") {
+                let reason = reason_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: closed_reason must be a string")
+                })?;
+                if !matches!(
+                    reason,
+                    "app_switch" | "screen_off" | "keyguard_lock" | "flush" | "pause"
+                ) {
+                    return Err(format!(
+                        "event seq {seq}: invalid screen_session closed_reason '{reason}'"
+                    ));
+                }
+            }
+        }
+        "screen_state" => {
+            let state = metadata
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    format!("event seq {seq}: screen_state event requires string metadata.state")
+                })?;
+            if !matches!(state, "screen_on" | "screen_off" | "unlocked" | "locked") {
+                return Err(format!(
+                    "event seq {seq}: invalid screen_state '{state}'; expected screen_on, screen_off, unlocked, or locked"
+                ));
+            }
+        }
+        "usage_checkpoint" => {
+            for count_key in ["events_emitted", "sessions_emitted"] {
+                if let Some(v) = metadata.get(count_key)
+                    && v.as_u64().is_none()
+                {
+                    return Err(format!(
+                        "event seq {seq}: usage_checkpoint.{count_key} must be a non-negative integer"
+                    ));
+                }
+            }
+            if let Some(trigger_val) = metadata.get("trigger") {
+                let trigger = trigger_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: usage_checkpoint.trigger must be a string")
+                })?;
+                if !matches!(
+                    trigger,
+                    "periodic_work" | "app_open" | "manual" | "pause" | "boot"
+                ) {
+                    return Err(format!(
+                        "event seq {seq}: invalid usage_checkpoint trigger '{trigger}'"
+                    ));
+                }
+            }
+        }
+        "steps" => {
+            let Some(steps_val) = value else {
+                return Err(format!(
+                    "event seq {seq}: steps event requires numeric step count in value"
+                ));
+            };
+            if steps_val < 0.0 {
+                return Err(format!(
+                    "event seq {seq}: steps value must be >= 0"
+                ));
+            }
+            if let Some(origin) = metadata.get("origin_package").and_then(Value::as_str) {
+                let trimmed = origin.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "event seq {seq}: steps.origin_package must not be empty"
+                    ));
+                }
+                validate_name_no_path_or_url(seq, "metadata.origin_package", trimmed)?;
+            }
+            if let Some(gran_val) = metadata.get("granularity") {
+                let gran = gran_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: steps.granularity must be a string")
+                })?;
+                if !matches!(gran, "bucket" | "hourly" | "daily") {
+                    return Err(format!(
+                        "event seq {seq}: invalid steps granularity '{gran}'"
+                    ));
                 }
             }
         }
         _ => {}
     }
 
+    Ok(())
+}
+
+fn validate_name_no_path_or_url(seq: i64, field: &str, value: &str) -> Result<(), String> {
+    if value.contains('\\') || value.contains('/') || value.contains("://") {
+        return Err(format!(
+            "event seq {seq}: {field} must be a bare executable/package name, not a path or URL"
+        ));
+    }
     Ok(())
 }
 
@@ -406,10 +527,127 @@ mod tests {
             IngestEvent {
                 kind: "keystrokes".to_owned(),
                 metadata: Map::new(),
-                ..base
+                ..base.clone()
             }
             .validate()
             .is_err()
+        );
+
+        // Phone event kinds: screen_session (no kind_detail!), screen_state, usage_checkpoint, steps.
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "screen_session".to_owned(),
+                metadata: serde_json::json!({
+                    "package": "com.google.android.youtube",
+                    "category": "feed",
+                    "closed_reason": "screen_off",
+                    "session_id": "s1"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // kind_detail and content fields must be rejected on screen_session.
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "screen_session".to_owned(),
+                metadata: serde_json::json!({
+                    "package": "com.google.android.youtube",
+                    "kind_detail": "foreground"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "screen_session".to_owned(),
+                metadata: serde_json::json!({
+                    "package": "org.mozilla.firefox",
+                    "url": "https://example.com/secret"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // screen_state, usage_checkpoint, and steps validation.
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "screen_state".to_owned(),
+                metadata: serde_json::json!({"state": "screen_off", "reason": "usage_events"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "usage_checkpoint".to_owned(),
+                metadata: serde_json::json!({
+                    "events_emitted": 12,
+                    "sessions_emitted": 4,
+                    "trigger": "periodic_work"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        // No app names or content permitted on usage_checkpoint.
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "usage_checkpoint".to_owned(),
+                metadata: serde_json::json!({"package": "com.foo"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "steps".to_owned(),
+                value: Some(4200.0),
+                metadata: serde_json::json!({
+                    "origin_package": "com.sec.android.app.shealth",
+                    "granularity": "daily"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base
+            }
+            .validate()
+            .is_ok()
         );
     }
 }
