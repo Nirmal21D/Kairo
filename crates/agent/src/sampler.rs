@@ -1,6 +1,10 @@
+use std::sync::{Arc, Condvar, Mutex};
+
 use serde_json::{Map, Value, json};
 use telemetry_core::{IngestEvent, LifecycleState};
 use ulid::Ulid;
+
+use crate::queue::PriorAgentState;
 
 /// Event ready to be assigned a monotonic `seq` and persisted into `LocalQueue`.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,13 +92,50 @@ pub struct TickInput {
     pub metrics: SystemSnapshot,
 }
 
-/// OS power / display state transitions received from Windows `WM_POWERBROADCAST`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Synchronization handle notified when the Tokio loop finishes persisting `WM_ENDSESSION`.
+#[derive(Debug, Clone)]
+pub struct SessionEndAck {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl SessionEndAck {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    pub fn notify_done(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut done = lock.lock().unwrap();
+        *done = true;
+        cvar.notify_all();
+    }
+
+    pub fn wait_timeout(&self, timeout: std::time::Duration) {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap();
+        if !*guard {
+            let _ = cvar.wait_timeout(guard, timeout);
+        }
+    }
+}
+
+/// OS power / display / session-end transitions received from Windows `WM_POWERBROADCAST`
+/// and `WM_ENDSESSION`.
+#[derive(Debug, Clone)]
 pub enum PowerEvent {
     Suspend { wall_ms: i64, tz_offset_secs: i32 },
     Resume { wall_ms: i64, tz_offset_secs: i32 },
-    DisplayOff { wall_ms: i64, tz_offset_secs: i32 },
-    DisplayOn { wall_ms: i64, tz_offset_secs: i32 },
+    DisplayOff { wall_ms: i64 },
+    DisplayOn,
+    SessionEnding {
+        wall_ms: i64,
+        tz_offset_secs: i32,
+        is_logoff: bool,
+        ack: Option<SessionEndAck>,
+    },
+    EndSessionCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -131,8 +172,76 @@ impl ActivityTracker {
         }
     }
 
-    /// Handles OS power/display notifications immediately so open sessions close
-    /// at the exact suspend or display-off boundary.
+    /// Determines whether the OS booted/restarted since the previous run, immune to
+    /// Hibernate/Resume (where `GetTickCount64` advances) and NTP clock corrections.
+    pub fn is_fresh_boot(
+        now_wall_ms: i64,
+        uptime_ms: u64,
+        prior: Option<&PriorAgentState>,
+    ) -> bool {
+        let Some(prev) = prior else {
+            return uptime_ms > 0;
+        };
+        if prev.is_first_run {
+            return uptime_ms > 0;
+        }
+        // 1. OS tick counter reset to a smaller value -> unambiguous reboot/restart.
+        if let Some(prev_uptime) = prev.previous_uptime_ms
+            && uptime_ms < prev_uptime
+        {
+            return true;
+        }
+        // 2. More wall time elapsed since last run than the OS has been up (+60s NTP margin)
+        //    -> machine must have rebooted in the gap (e.g., short prior run then long power-off).
+        if let Some(prev_wall) = prev.previous_wall_ms {
+            let wall_gap = now_wall_ms.saturating_sub(prev_wall);
+            let uptime_i64 = i64::try_from(uptime_ms).unwrap_or(i64::MAX);
+            if wall_gap > uptime_i64.saturating_add(60_000) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Emits `boot` (only when an actual OS boot/restart occurred) and `agent_start`
+    /// (tagged with `previous_exit: "unclean"` if the prior run crashed/was killed).
+    pub fn startup_events(
+        &self,
+        now_wall_ms: i64,
+        tz_offset_secs: i32,
+        uptime_ms: u64,
+        prior: Option<&PriorAgentState>,
+    ) -> Vec<PendingEvent> {
+        let mut out = Vec::new();
+        if Self::is_fresh_boot(now_wall_ms, uptime_ms, prior) {
+            let boot_wall_ms =
+                now_wall_ms.saturating_sub(i64::try_from(uptime_ms).unwrap_or(i64::MAX));
+            out.push(lifecycle_event(
+                LifecycleState::Boot,
+                boot_wall_ms,
+                tz_offset_secs,
+                Some("os_uptime"),
+                None,
+                None,
+            ));
+        }
+
+        let prev_exit = match prior {
+            Some(p) if !p.is_first_run && !p.previous_clean_exit => Some("unclean"),
+            _ => None,
+        };
+        out.push(lifecycle_event(
+            LifecycleState::AgentStart,
+            now_wall_ms,
+            tz_offset_secs,
+            None,
+            Some(env!("CARGO_PKG_VERSION")),
+            prev_exit,
+        ));
+        out
+    }
+
+    /// Handles OS power/display/session-end notifications immediately.
     pub fn on_power_event(&mut self, event: PowerEvent) -> Vec<PendingEvent> {
         let mut out = Vec::new();
         match event {
@@ -151,6 +260,7 @@ impl ActivityTracker {
                         tz_offset_secs,
                         Some("power_notify"),
                         None,
+                        None,
                     ));
                 }
                 self.last_wall_ms = Some(wall_ms);
@@ -168,33 +278,47 @@ impl ActivityTracker {
                         tz_offset_secs,
                         Some(&format!("gap_secs:{gap_secs}")),
                         None,
+                        None,
                     ));
                 }
                 self.display_off = false;
                 self.last_wall_ms = Some(wall_ms);
             }
-            PowerEvent::DisplayOff { wall_ms, .. } => {
+            PowerEvent::DisplayOff { wall_ms } => {
                 self.display_off = true;
                 if let Some(sess) = self.open_session.take() {
                     out.push(build_app_focus(&sess, wall_ms, "idle"));
                 }
             }
-            PowerEvent::DisplayOn { .. } => {
+            PowerEvent::DisplayOn => {
                 self.display_off = false;
             }
+            PowerEvent::SessionEnding {
+                wall_ms,
+                tz_offset_secs,
+                is_logoff,
+                ..
+            } => {
+                let (focus_reason, lc_state, lc_reason) = if is_logoff {
+                    ("logoff", LifecycleState::AgentStop, "logoff")
+                } else {
+                    ("shutdown", LifecycleState::Shutdown, "os_shutdown")
+                };
+                if let Some(sess) = self.open_session.take() {
+                    out.push(build_app_focus(&sess, wall_ms, focus_reason));
+                }
+                out.push(lifecycle_event(
+                    lc_state,
+                    wall_ms,
+                    tz_offset_secs,
+                    Some(lc_reason),
+                    None,
+                    None,
+                ));
+            }
+            PowerEvent::EndSessionCancelled => {}
         }
         out
-    }
-
-    /// Emits the initial `agent_start` lifecycle event.
-    pub fn startup_event(&self, now_wall_ms: i64, tz_offset_secs: i32) -> PendingEvent {
-        lifecycle_event(
-            LifecycleState::AgentStart,
-            now_wall_ms,
-            tz_offset_secs,
-            None,
-            Some(env!("CARGO_PKG_VERSION")),
-        )
     }
 
     /// Advances the tracker by one sampling tick and returns events to enqueue.
@@ -219,12 +343,14 @@ impl ActivityTracker {
                     input.tz_offset_secs,
                     Some("clock_jump"),
                     None,
+                    None,
                 ));
                 out.push(lifecycle_event(
                     LifecycleState::Resume,
                     input.now_wall_ms,
                     input.tz_offset_secs,
                     Some(&format!("gap_secs:{gap_secs}")),
+                    None,
                     None,
                 ));
             }
@@ -335,6 +461,7 @@ impl ActivityTracker {
             tz_offset_secs,
             Some("clean_exit"),
             None,
+            None,
         ));
         out
     }
@@ -420,6 +547,7 @@ fn lifecycle_event(
     tz_offset_secs: i32,
     reason: Option<&str>,
     agent_version: Option<&str>,
+    previous_exit: Option<&str>,
 ) -> PendingEvent {
     let mut metadata = Map::new();
     metadata.insert("state".to_owned(), json!(state.as_str()));
@@ -434,6 +562,9 @@ fn lifecycle_event(
     }
     if let Some(ver) = agent_version {
         metadata.insert("agent_version".to_owned(), json!(ver));
+    }
+    if let Some(prev) = previous_exit {
+        metadata.insert("previous_exit".to_owned(), json!(prev));
     }
 
     PendingEvent {
@@ -646,5 +777,112 @@ mod tests {
             metrics: base_metrics(20.0),
         });
         assert!(!post.iter().any(|e| e.kind == "device_lifecycle"));
+    }
+
+    #[test]
+    fn handles_shutdown_restart_logoff_cancelled_shutdown_unclean_exit_and_clock_correction() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        // Start in brave.exe at t=10_000
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(15.0),
+        });
+
+        // 1. Cancelled shutdown (WM_ENDSESSION wParam=FALSE) must leave open session untouched!
+        let cancelled = tracker.on_power_event(PowerEvent::EndSessionCancelled);
+        assert!(cancelled.is_empty());
+
+        // 2. OS Shutdown (WM_ENDSESSION wParam=TRUE, is_logoff=false) closes brave.exe as shutdown
+        //    and emits device_lifecycle state=shutdown.
+        let shut = tracker.on_power_event(PowerEvent::SessionEnding {
+            wall_ms: 40_000,
+            tz_offset_secs: 19800,
+            is_logoff: false,
+            ack: None,
+        });
+        assert_eq!(shut.len(), 2);
+        assert_eq!(shut[0].kind, "app_focus");
+        assert_eq!(shut[0].metadata["closed_reason"], "shutdown");
+        assert_eq!(shut[1].kind, "device_lifecycle");
+        assert_eq!(shut[1].metadata["state"], "shutdown");
+        assert_eq!(shut[1].metadata["reason"], "os_shutdown");
+
+        // 3. Logoff (WM_ENDSESSION wParam=TRUE, is_logoff=true) closes session as logoff + agent_stop.
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 50_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(15.0),
+        });
+        let logoff = tracker.on_power_event(PowerEvent::SessionEnding {
+            wall_ms: 60_000,
+            tz_offset_secs: 19800,
+            is_logoff: true,
+            ack: None,
+        });
+        assert_eq!(logoff.len(), 2);
+        assert_eq!(logoff[0].metadata["closed_reason"], "logoff");
+        assert_eq!(logoff[1].metadata["state"], "agent_stop");
+        assert_eq!(logoff[1].metadata["reason"], "logoff");
+
+        // 4. Restart: uptime reset (25_000 < prev 500_000) -> emits boot + clean agent_start.
+        let clean_prior = PriorAgentState {
+            is_first_run: false,
+            previous_clean_exit: true,
+            previous_uptime_ms: Some(500_000),
+            previous_wall_ms: Some(1_000_000),
+        };
+        let restart_evs = tracker.startup_events(1_200_000, 19800, 25_000, Some(&clean_prior));
+        assert_eq!(restart_evs.len(), 2);
+        assert_eq!(restart_evs[0].metadata["state"], "boot");
+        assert_eq!(restart_evs[0].start_utc_ms, 1_175_000);
+        assert_eq!(restart_evs[1].metadata["state"], "agent_start");
+        assert!(restart_evs[1].metadata.get("previous_exit").is_none());
+
+        // 5. Unclean exit (previous_clean_exit = false) -> agent_start sets previous_exit: "unclean",
+        //    and with clock correction (+120s NTP shift without reboot, uptime >= prev_uptime), NO false boot!
+        let unclean_ntp_prior = PriorAgentState {
+            is_first_run: false,
+            previous_clean_exit: false,
+            previous_uptime_ms: Some(500_000),
+            previous_wall_ms: Some(1_000_000),
+        };
+        let ntp_evs = tracker.startup_events(1_125_000, 19800, 505_000, Some(&unclean_ntp_prior));
+        assert_eq!(ntp_evs.len(), 1); // NO false boot!
+        assert_eq!(ntp_evs[0].metadata["state"], "agent_start");
+        assert_eq!(ntp_evs[0].metadata["previous_exit"], "unclean");
+
+        // Backward NTP shift (-300s) also does NOT emit a false boot.
+        let backward_ntp = tracker.startup_events(700_000, 19800, 505_000, Some(&clean_prior));
+        assert_eq!(backward_ntp.len(), 1);
+        assert_eq!(backward_ntp[0].metadata["state"], "agent_start");
+
+        // Hibernate + agent restart (uptime jumped +1_000_000 across hibernate, no reboot) -> NO false boot.
+        let hib_evs = tracker.startup_events(2_000_000, 19800, 1_500_000, Some(&clean_prior));
+        assert_eq!(hib_evs.len(), 1);
+        assert_eq!(hib_evs[0].metadata["state"], "agent_start");
+
+        // Validate every generated lifecycle event passes telemetry-core allow-list.
+        for (idx, ev) in shut
+            .iter()
+            .chain(logoff.iter())
+            .chain(restart_evs.iter())
+            .chain(ntp_evs.iter())
+            .enumerate()
+        {
+            assert!(
+                ev.into_ingest_event(idx as i64 + 1).validate().is_ok(),
+                "failed allow-list: {ev:?}"
+            );
+        }
     }
 }

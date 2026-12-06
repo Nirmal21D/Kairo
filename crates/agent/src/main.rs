@@ -19,9 +19,11 @@ use telemetry_core::DEFAULT_IDLE_THRESHOLD_SECS;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    platform::{MetricsCollector, local_now, sample_windows_activity, spawn_power_listener},
+    platform::{
+        MetricsCollector, local_now, os_uptime_ms, sample_windows_activity, spawn_power_listener,
+    },
     queue::LocalQueue,
-    sampler::{ActivityTracker, SamplerConfig, TickInput},
+    sampler::{ActivityTracker, PowerEvent, SamplerConfig, TickInput},
 };
 
 #[derive(Parser)]
@@ -217,14 +219,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut collector = MetricsCollector::new();
 
     let (now_ms, tz_secs) = local_now();
-    let start_ev = tracker.startup_event(now_ms, tz_secs);
+    let uptime_ms = os_uptime_ms();
+    let prior = queue.as_ref().map(|q| q.prior_state());
+    let start_events = tracker.startup_events(now_ms, tz_secs, uptime_ms, prior);
     if let Some(q) = &queue {
-        q.enqueue_batch(&[start_ev], now_ms).await?;
+        q.enqueue_batch(&start_events, now_ms, uptime_ms).await?;
     } else {
-        println!(
-            "[dry-run] {}",
-            serde_json::to_string(&start_ev.into_ingest_event(1))?
-        );
+        for (i, ev) in start_events.iter().enumerate() {
+            println!(
+                "[dry-run] {}",
+                serde_json::to_string(&ev.into_ingest_event(i as i64 + 1))?
+            );
+        }
     }
 
     let client = Client::builder()
@@ -237,8 +243,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut last_mono = Instant::now();
     let mut backoff_until: Option<Instant> = None;
     let mut upload_failures: u32 = 0;
-    let mut dry_seq: i64 = 2;
+    let mut dry_seq: i64 = start_events.len() as i64 + 1;
     let mut ticks: u64 = 0;
+    let mut session_ended_via_os = false;
 
     loop {
         if cli.max_ticks.is_some_and(|max| ticks >= max) {
@@ -248,14 +255,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::select! {
             Some(power_ev) = power_rx.recv() => {
                 let (now_ms, _) = local_now();
+                let up_ms = os_uptime_ms();
+                let ack_opt = match &power_ev {
+                    PowerEvent::SessionEnding { ack, .. } => ack.clone(),
+                    _ => None,
+                };
+                let is_ending = matches!(power_ev, PowerEvent::SessionEnding { .. });
+                let is_resume = matches!(power_ev, PowerEvent::Resume { .. });
+
                 let events = tracker.on_power_event(power_ev);
                 if !events.is_empty() {
                     if let Some(q) = &queue {
-                        if let Err(e) = q.enqueue_batch(&events, now_ms).await {
+                        if let Err(e) = q.enqueue_batch(&events, now_ms, up_ms).await {
                             tracing::error!(error = %e, "failed to enqueue power event");
                         }
-                        if matches!(power_ev, crate::sampler::PowerEvent::Resume { .. }) {
-                            // Try uploading right away on wake so suspend/resume reaches the hub promptly.
+                        if is_ending {
+                            let _ = q.mark_clean_exit(now_ms, up_ms).await;
+                            // Best-effort quick flush capped at 1.0s so WM_ENDSESSION stays < 2s.
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(1000),
+                                uploader::flush_once(&client, &server_url, &token, q),
+                            ).await;
+                        } else if is_resume {
                             let _ = uploader::flush_once(&client, &server_url, &token, q).await;
                         }
                     } else {
@@ -268,6 +289,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                     }
                 }
+
+                if let Some(ack) = ack_opt {
+                    ack.notify_done();
+                }
+                if is_ending {
+                    session_ended_via_os = true;
+                    break;
+                }
             }
             _ = tokio::time::sleep(sample_dur) => {
                 ticks += 1;
@@ -276,6 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 last_mono = now_mono;
 
                 let (now_ms, tz_secs) = local_now();
+                let up_ms = os_uptime_ms();
                 let (active_app, idle_ms, is_locked) = sample_windows_activity();
                 let metrics = collector.collect();
 
@@ -291,7 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                 if let Some(q) = &queue {
                     if !events.is_empty()
-                        && let Err(e) = q.enqueue_batch(&events, now_ms).await
+                        && let Err(e) = q.enqueue_batch(&events, now_ms, up_ms).await
                     {
                         tracing::error!(error = %e, "failed to enqueue events to local buffer");
                     }
@@ -345,24 +375,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    let (now_ms, tz_secs) = local_now();
-    let stop_events = tracker.flush_shutdown(now_ms, tz_secs);
-    if let Some(q) = queue {
-        if let Err(e) = q.enqueue_batch(&stop_events, now_ms).await {
-            tracing::error!(error = %e, "failed to enqueue shutdown events");
+    if !session_ended_via_os {
+        let (now_ms, tz_secs) = local_now();
+        let up_ms = os_uptime_ms();
+        let stop_events = tracker.flush_shutdown(now_ms, tz_secs);
+        if let Some(q) = queue {
+            if let Err(e) = q.enqueue_batch(&stop_events, now_ms, up_ms).await {
+                tracing::error!(error = %e, "failed to enqueue shutdown events");
+            }
+            let _ = q.mark_clean_exit(now_ms, up_ms).await;
+            if let Err(e) = uploader::flush_once(&client, &server_url, &token, &q).await {
+                tracing::warn!(error = %e, "final shutdown upload failed; events remain safely in buffer");
+            }
+            q.close().await;
+        } else {
+            for ev in &stop_events {
+                println!(
+                    "[dry-run] {}",
+                    serde_json::to_string(&ev.into_ingest_event(dry_seq))?
+                );
+                dry_seq += 1;
+            }
         }
-        if let Err(e) = uploader::flush_once(&client, &server_url, &token, &q).await {
-            tracing::warn!(error = %e, "final shutdown upload failed; events remain safely in buffer");
-        }
+    } else if let Some(q) = queue {
         q.close().await;
-    } else {
-        for ev in &stop_events {
-            println!(
-                "[dry-run] {}",
-                serde_json::to_string(&ev.into_ingest_event(dry_seq))?
-            );
-            dry_seq += 1;
-        }
     }
 
     Ok(())

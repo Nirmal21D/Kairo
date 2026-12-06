@@ -157,7 +157,7 @@ fn validate_metadata_allowlist(
     metadata: &Map<String, Value>,
 ) -> Result<(), String> {
     let allowed: &[&str] = match kind {
-        "device_lifecycle" => &["state", "reason", "gap_secs", "agent_version"],
+        "device_lifecycle" => &["state", "reason", "gap_secs", "agent_version", "previous_exit"],
         "app_focus" => &["app", "session_id", "closed_reason", "merged", "idle"],
         "system_sample" => &[
             "cpu_pct",
@@ -205,6 +205,16 @@ fn validate_metadata_allowlist(
                     format!("event seq {seq}: device_lifecycle event requires string metadata.state")
                 })?;
             state.parse::<LifecycleState>()?;
+            if let Some(prev_exit) = metadata.get("previous_exit") {
+                let val = prev_exit.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: previous_exit must be a string")
+                })?;
+                if !matches!(val, "clean" | "unclean") {
+                    return Err(format!(
+                        "event seq {seq}: invalid previous_exit '{val}'"
+                    ));
+                }
+            }
         }
         "app_focus" => {
             let app = metadata
@@ -226,7 +236,7 @@ fn validate_metadata_allowlist(
                 })?;
                 if !matches!(
                     reason,
-                    "app_switch" | "idle" | "suspend" | "lock" | "shutdown" | "flush"
+                    "app_switch" | "idle" | "suspend" | "lock" | "shutdown" | "logoff" | "flush"
                 ) {
                     return Err(format!(
                         "event seq {seq}: invalid closed_reason '{reason}'"

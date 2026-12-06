@@ -4,13 +4,23 @@ use sysinfo::{Components, Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, Sys
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
-use crate::sampler::{PowerEvent, SystemSnapshot, TopProcess};
+use crate::sampler::{PowerEvent, SessionEndAck, SystemSnapshot, TopProcess};
 
 pub fn local_now() -> (i64, i32) {
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let utc_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
     let offset_secs = now.offset().whole_seconds();
     (utc_ms, offset_secs)
+}
+
+#[cfg(windows)]
+pub fn os_uptime_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+#[cfg(not(windows))]
+pub fn os_uptime_ms() -> u64 {
+    0
 }
 
 /// Collects machine metrics and agent self-usage via `sysinfo` without exposing paths or cmdlines.
@@ -269,10 +279,10 @@ pub fn spawn_power_listener() -> (mpsc::UnboundedReceiver<PowerEvent>, PowerList
             },
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, GetMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-                PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassW,
-                TranslateMessage, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WNDCLASSW,
-                WS_OVERLAPPED,
+                DispatchMessageW, ENDSESSION_LOGOFF, GetMessageW, MSG, PBT_APMRESUMEAUTOMATIC,
+                PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostQuitMessage,
+                RegisterClassW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
+                WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
             },
         },
     };
@@ -328,15 +338,9 @@ pub fn spawn_power_listener() -> (mpsc::UnboundedReceiver<PowerEvent>, PowerList
                                 };
                                 let state = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
                                 if state == 0 {
-                                    let _ = tx.send(PowerEvent::DisplayOff {
-                                        wall_ms,
-                                        tz_offset_secs,
-                                    });
+                                    let _ = tx.send(PowerEvent::DisplayOff { wall_ms });
                                 } else {
-                                    let _ = tx.send(PowerEvent::DisplayOn {
-                                        wall_ms,
-                                        tz_offset_secs,
-                                    });
+                                    let _ = tx.send(PowerEvent::DisplayOn);
                                 }
                             }
                         }
@@ -344,6 +348,34 @@ pub fn spawn_power_listener() -> (mpsc::UnboundedReceiver<PowerEvent>, PowerList
                     }
                 }
                 1
+            }
+            WM_QUERYENDSESSION => {
+                // Approve shutdown query without modifying state (shutdown can still be cancelled).
+                1
+            }
+            WM_ENDSESSION => {
+                if let Some(tx) = POWER_TX.get() {
+                    if wparam == 0 {
+                        let _ = tx.send(PowerEvent::EndSessionCancelled);
+                    } else {
+                        let (wall_ms, tz_offset_secs) = local_now();
+                        let is_logoff = (lparam as u32 & ENDSESSION_LOGOFF) != 0;
+                        let ack = SessionEndAck::new();
+                        if tx
+                            .send(PowerEvent::SessionEnding {
+                                wall_ms,
+                                tz_offset_secs,
+                                is_logoff,
+                                ack: Some(ack.clone()),
+                            })
+                            .is_ok()
+                        {
+                            // Wait briefly (< 2s, no ShutdownBlockReasonCreate) for SQLite write + quick flush.
+                            ack.wait_timeout(std::time::Duration::from_millis(1500));
+                        }
+                    }
+                }
+                0
             }
             WM_CLOSE => {
                 unsafe { DestroyWindow(hwnd) };

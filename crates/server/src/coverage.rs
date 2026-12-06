@@ -576,4 +576,66 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
+
+    #[tokio::test]
+    async fn agent_stop_to_agent_start_bridges_fast_startup_gap_as_explained_off_time() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_coverage_fast_startup_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let dev = devices::create_device(&pool, "g15", DeviceKind::Laptop)
+            .await
+            .unwrap();
+
+        let d = Date::from_calendar_date(2026, time::Month::December, 3).unwrap();
+        let (d_start, d_end) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+
+        // Fast Startup logoff emits agent_stop at 01:00; user turns PC back on at 09:00 -> agent_start.
+        let t_stop = d_start + 3600 * 1000;
+        let t_start = d_start + 9 * 3600 * 1000;
+        insert_event(
+            &pool,
+            "r1",
+            "e1",
+            &dev.id,
+            1,
+            "device_lifecycle",
+            t_stop,
+            t_stop,
+            0,
+            "{\"state\":\"agent_stop\",\"reason\":\"logoff\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r2",
+            "e2",
+            &dev.id,
+            2,
+            "device_lifecycle",
+            t_start,
+            t_start,
+            0,
+            "{\"state\":\"agent_start\"}",
+        )
+        .await;
+
+        rebuild_all_at(&pool, d_end + 1000).await.unwrap();
+        let (asleep_secs,): (i64,) =
+            sqlx::query_as("SELECT asleep_secs FROM coverage WHERE day = '2026-12-03';")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(asleep_secs, 8 * 3600);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
 }

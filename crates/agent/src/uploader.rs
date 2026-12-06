@@ -226,6 +226,7 @@ mod tests {
                     make_pending("app_focus", ("app", "wezterm.exe")),
                 ],
                 2000,
+                10_000,
             )
             .await
             .unwrap();
