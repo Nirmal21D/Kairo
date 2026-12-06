@@ -6,9 +6,10 @@ mod sampler;
 mod uploader;
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
+    io::Write,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -29,19 +30,37 @@ use crate::{
 struct Cli {
     /// Base URL of the Personal Telemetry Hub server (e.g. http://100.75.204.81:8080).
     #[arg(long, env = "TELEMETRY_SERVER_URL")]
-    server_url: String,
+    server_url: Option<String>,
 
-    /// Device bearer token generated via `telemetry-server device add`.
+    /// Device bearer token (prefer TELEMETRY_AGENT_TOKEN or --token-file over --token).
     #[arg(long, env = "TELEMETRY_AGENT_TOKEN")]
-    token: String,
+    token: Option<String>,
+
+    /// Path to a private file containing the bearer token (trimmed).
+    #[arg(long, env = "TELEMETRY_AGENT_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
 
     /// Path to the local SQLite store-and-forward buffer database.
-    #[arg(long, env = "TELEMETRY_AGENT_DB", default_value = "agent-buffer.db")]
-    db_path: PathBuf,
+    /// Defaults to %LOCALAPPDATA%\PersonalTelemetryHub\agent-buffer.db on Windows.
+    #[arg(long, env = "TELEMETRY_AGENT_DB")]
+    db_path: Option<PathBuf>,
 
-    /// Path to the agent log file (essential when running without a console window).
-    #[arg(long, env = "TELEMETRY_AGENT_LOG", default_value = "telemetry-agent.log")]
-    log_path: PathBuf,
+    /// Path to the agent log file.
+    /// Defaults to %LOCALAPPDATA%\PersonalTelemetryHub\telemetry-agent.log on Windows.
+    #[arg(long, env = "TELEMETRY_AGENT_LOG")]
+    log_path: Option<PathBuf>,
+
+    /// Attach or allocate a visible console window and mirror logs to stdout/stderr.
+    #[arg(long, default_value_t = false)]
+    console: bool,
+
+    /// Print what events would be sent as JSON to stdout without uploading or touching the server.
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
+    /// Optional limit on sampling ticks before exiting cleanly (useful with --dry-run).
+    #[arg(long)]
+    max_ticks: Option<u64>,
 
     /// Seconds between active-app/idle ticks.
     #[arg(long, env = "TELEMETRY_SAMPLE_SECS", default_value_t = 5)]
@@ -60,16 +79,130 @@ struct Cli {
     system_sample_secs: u64,
 }
 
+#[derive(Clone)]
+struct LogSink {
+    file: Arc<Mutex<File>>,
+    mirror_console: bool,
+}
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut f = self.file.lock().unwrap();
+        f.write_all(buf)?;
+        if self.mirror_console {
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.lock().unwrap().flush()?;
+        if self.mirror_console {
+            let _ = std::io::stderr().flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+    type Writer = LogSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn default_agent_data_dir() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local_app_data).join("PersonalTelemetryHub")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".local/share/personal-telemetry-hub")
+    } else {
+        PathBuf::from(".")
+    }
+}
+
+fn resolve_token(cli: &Cli) -> Result<String, String> {
+    if let Some(tok) = cli
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(tok.to_owned());
+    }
+    if let Some(path) = &cli.token_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read token file '{}': {e}", path.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("token file '{}' is empty", path.display()));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Err("missing device token: set TELEMETRY_AGENT_TOKEN or --token-file".to_owned())
+}
+
+#[cfg(windows)]
+fn ensure_console_attached() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            let _ = AllocConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_console_attached() {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
-    init_logging(&cli.log_path)?;
 
-    let queue = LocalQueue::open(&cli.db_path).await?;
+    let mirror_console = cli.console || cli.dry_run || cfg!(debug_assertions);
+    if cli.console || cli.dry_run {
+        ensure_console_attached();
+    }
+
+    let data_dir = default_agent_data_dir();
+    let db_path = cli
+        .db_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join("agent-buffer.db"));
+    let log_path = cli
+        .log_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join("telemetry-agent.log"));
+
+    init_logging(&log_path, mirror_console)?;
+
+    let (server_url, token) = if cli.dry_run {
+        (String::new(), String::new())
+    } else {
+        let url = cli
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing server URL: set TELEMETRY_SERVER_URL or --server-url (or pass --dry-run)")?
+            .to_owned();
+        let tok = resolve_token(&cli)?;
+        (url, tok)
+    };
+
+    let queue = if cli.dry_run {
+        None
+    } else {
+        Some(LocalQueue::open(&db_path).await?)
+    };
+
     tracing::info!(
-        epoch = %queue.epoch(),
-        db = %cli.db_path.display(),
-        server_url = %cli.server_url,
+        dry_run = cli.dry_run,
+        epoch = queue.as_ref().map(|q| q.epoch()).unwrap_or("(dry-run)"),
+        db = %db_path.display(),
+        log = %log_path.display(),
+        server_url = if cli.dry_run { "(dry-run)" } else { server_url.as_str() },
         idle_secs = cli.idle_secs,
         "telemetry-agent starting"
     );
@@ -86,7 +219,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let (now_ms, tz_secs) = local_now();
     let start_ev = tracker.startup_event(now_ms, tz_secs);
-    queue.enqueue_batch(&[start_ev], now_ms).await?;
+    if let Some(q) = &queue {
+        q.enqueue_batch(&[start_ev], now_ms).await?;
+    } else {
+        println!(
+            "[dry-run] {}",
+            serde_json::to_string(&start_ev.into_ingest_event(1))?
+        );
+    }
 
     let client = Client::builder()
         .user_agent("personal-telemetry-agent/0.1")
@@ -97,10 +237,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut last_mono = Instant::now();
     let mut backoff_until: Option<Instant> = None;
     let mut upload_failures: u32 = 0;
+    let mut dry_seq: i64 = 2;
+    let mut ticks: u64 = 0;
 
     loop {
+        if cli.max_ticks.is_some_and(|max| ticks >= max) {
+            break;
+        }
+
         tokio::select! {
             _ = tokio::time::sleep(sample_dur) => {
+                ticks += 1;
                 let now_mono = Instant::now();
                 let mono_elapsed_ms = now_mono.duration_since(last_mono).as_millis() as i64;
                 last_mono = now_mono;
@@ -119,41 +266,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     metrics,
                 });
 
-                if !events.is_empty()
-                    && let Err(e) = queue.enqueue_batch(&events, now_ms).await
-                {
-                    tracing::error!(error = %e, "failed to enqueue events to local buffer");
-                }
+                if let Some(q) = &queue {
+                    if !events.is_empty()
+                        && let Err(e) = q.enqueue_batch(&events, now_ms).await
+                    {
+                        tracing::error!(error = %e, "failed to enqueue events to local buffer");
+                    }
 
-                let can_upload = backoff_until.is_none_or(|until| now_mono >= until);
-                if can_upload {
-                    match uploader::flush_once(&client, &cli.server_url, &cli.token, &queue).await {
-                        Ok(Some(ack)) => {
-                            upload_failures = 0;
-                            backoff_until = None;
-                            tracing::debug!(
-                                accepted = ack.accepted,
-                                duplicates = ack.duplicates,
-                                highest_confirmed = ?ack.highest_confirmed_seq,
-                                "uploaded telemetry batch"
-                            );
+                    let can_upload = backoff_until.is_none_or(|until| now_mono >= until);
+                    if can_upload {
+                        match uploader::flush_once(&client, &server_url, &token, q).await {
+                            Ok(Some(outcome)) => {
+                                upload_failures = 0;
+                                backoff_until = None;
+                                tracing::info!(
+                                    accepted = outcome.accepted,
+                                    duplicates = outcome.duplicates,
+                                    quarantined = outcome.quarantined,
+                                    highest_confirmed = ?outcome.highest_confirmed_seq,
+                                    "uploaded telemetry batch"
+                                );
+                            }
+                            Ok(None) => {
+                                upload_failures = 0;
+                                backoff_until = None;
+                            }
+                            Err(err) => {
+                                upload_failures = upload_failures.saturating_add(1);
+                                let wait_secs = (5u64 << upload_failures.min(6)).min(300);
+                                backoff_until = Some(now_mono + Duration::from_secs(wait_secs));
+                                let buffered = q.pending_count().await.unwrap_or(-1);
+                                tracing::warn!(
+                                    error = %err,
+                                    retry_in_secs = wait_secs,
+                                    buffered_events = buffered,
+                                    "upload failed; keeping events buffered locally"
+                                );
+                            }
                         }
-                        Ok(None) => {
-                            upload_failures = 0;
-                            backoff_until = None;
-                        }
-                        Err(err) => {
-                            upload_failures = upload_failures.saturating_add(1);
-                            let wait_secs = (5u64 << upload_failures.min(6)).min(300);
-                            backoff_until = Some(now_mono + Duration::from_secs(wait_secs));
-                            let buffered = queue.pending_count().await.unwrap_or(-1);
-                            tracing::warn!(
-                                error = %err,
-                                retry_in_secs = wait_secs,
-                                buffered_events = buffered,
-                                "upload failed; keeping events buffered locally"
-                            );
-                        }
+                    }
+                } else {
+                    for ev in &events {
+                        println!(
+                            "[dry-run] {}",
+                            serde_json::to_string(&ev.into_ingest_event(dry_seq))?
+                        );
+                        dry_seq += 1;
                     }
                 }
             }
@@ -166,18 +324,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let (now_ms, tz_secs) = local_now();
     let stop_events = tracker.flush_shutdown(now_ms, tz_secs);
-    if let Err(e) = queue.enqueue_batch(&stop_events, now_ms).await {
-        tracing::error!(error = %e, "failed to enqueue shutdown events");
-    }
-    if let Err(e) = uploader::flush_once(&client, &cli.server_url, &cli.token, &queue).await {
-        tracing::warn!(error = %e, "final shutdown upload failed; events remain safely in buffer");
+    if let Some(q) = queue {
+        if let Err(e) = q.enqueue_batch(&stop_events, now_ms).await {
+            tracing::error!(error = %e, "failed to enqueue shutdown events");
+        }
+        if let Err(e) = uploader::flush_once(&client, &server_url, &token, &q).await {
+            tracing::warn!(error = %e, "final shutdown upload failed; events remain safely in buffer");
+        }
+        q.close().await;
+    } else {
+        for ev in &stop_events {
+            println!(
+                "[dry-run] {}",
+                serde_json::to_string(&ev.into_ingest_event(dry_seq))?
+            );
+            dry_seq += 1;
+        }
     }
 
-    queue.close().await;
     Ok(())
 }
 
-fn init_logging(log_path: &PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn init_logging(
+    log_path: &PathBuf,
+    mirror_console: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -186,13 +357,18 @@ fn init_logging(log_path: &PathBuf) -> Result<(), Box<dyn std::error::Error + Se
         .append(true)
         .open(log_path)?;
 
+    let sink = LogSink {
+        file: Arc::new(Mutex::new(file)),
+        mirror_console,
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,telemetry_agent=debug")),
         )
         .with_ansi(false)
-        .with_writer(Mutex::new(file))
+        .with_writer(sink)
         .init();
 
     Ok(())

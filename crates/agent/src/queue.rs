@@ -46,6 +46,12 @@ impl LocalQueue {
                 seq            INTEGER PRIMARY KEY,
                 event_json     TEXT NOT NULL,
                 created_utc_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS quarantine (
+                seq            INTEGER PRIMARY KEY,
+                event_json     TEXT NOT NULL,
+                reason         TEXT NOT NULL,
+                quarantined_ms INTEGER NOT NULL
             );",
         )
         .execute(&pool)
@@ -155,6 +161,57 @@ impl LocalQueue {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
+    }
+
+    /// Moves a permanently rejected event (e.g., HTTP 400) out of `outbound_queue`
+    /// into `quarantine` so it never blocks valid events behind it.
+    pub async fn quarantine_event(
+        &self,
+        seq: i64,
+        reason: &str,
+        now_utc_ms: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT event_json FROM outbound_queue WHERE seq = ?;")
+                .bind(seq)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        let Some((event_json,)) = row else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+
+        sqlx::query(
+            "INSERT INTO quarantine (seq, event_json, reason, quarantined_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(seq) DO UPDATE SET
+                reason = excluded.reason,
+                quarantined_ms = excluded.quarantined_ms;",
+        )
+        .bind(seq)
+        .bind(event_json)
+        .bind(reason)
+        .bind(now_utc_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM outbound_queue WHERE seq = ?;")
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    #[allow(dead_code)]
+    pub async fn quarantine_count(&self) -> Result<i64, sqlx::Error> {
+        let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM quarantine;")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(cnt)
     }
 
     pub async fn pending_count(&self) -> Result<i64, sqlx::Error> {
