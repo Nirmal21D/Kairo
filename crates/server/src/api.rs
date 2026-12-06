@@ -156,6 +156,13 @@ mod tests {
             .unwrap();
 
         let now = devices::now_utc_ms();
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id IN (?, ?);")
+            .bind(now - 60_000)
+            .bind(&g15.id)
+            .bind(&phone.id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut meta = Map::new();
         meta.insert("app".to_owned(), json!("wezterm"));
         let laptop_batch = serde_json::to_vec(&IngestBatchRequest {

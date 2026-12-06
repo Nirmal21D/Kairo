@@ -87,8 +87,18 @@ enum Command {
     Verify,
     /// Rebuild hourly and daily rollups from existing events (non-destructive).
     Rollups,
-    /// Rebuild the derived per-device daily coverage cache from events.
-    Coverage,
+    /// Rebuild (or explain) derived per-device daily coverage from events.
+    Coverage {
+        /// Print an interval-by-interval breakdown with bounding events instead of rebuilding.
+        #[arg(long, default_value_t = false)]
+        explain: bool,
+        /// Filter explanation to a specific device name or ID.
+        #[arg(long)]
+        device: Option<String>,
+        /// Filter explanation to a specific local day (YYYY-MM-DD).
+        #[arg(long)]
+        day: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -286,14 +296,81 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let rows = rollups::rebuild_rollups(&pool).await?;
             println!("Rebuilt {rows} rollup rows in event_rollups (events untouched).");
         }
-        Some(Command::Coverage) => {
-            let pool = db::open_pool(&cli.db_path).await?;
-            let rows = coverage::rebuild_all(&pool).await?;
-            println!("Rebuilt {rows} daily coverage rows from events.");
+        Some(Command::Coverage { explain, device, day }) => {
+            if explain {
+                let pool = db::open_readonly_pool(&cli.db_path).await?;
+                let now_ms = devices::now_utc_ms();
+                let reports = coverage::explain_filtered(
+                    &pool,
+                    device.as_deref(),
+                    day.as_deref(),
+                    now_ms,
+                )
+                .await?;
+                print_coverage_explanation(&reports);
+            } else {
+                let pool = db::open_pool(&cli.db_path).await?;
+                let rows = coverage::rebuild_all(&pool).await?;
+                println!("Rebuilt {rows} daily coverage rows from events.");
+            }
         }
     }
 
     Ok(())
+}
+
+fn print_coverage_explanation(reports: &[coverage::ExplainedDayCoverage]) {
+    if reports.is_empty() {
+        println!("No matching coverage intervals found.");
+        return;
+    }
+
+    for rep in reports {
+        let tz = rep.summary.tz_offset_secs;
+        let span_secs = (rep.window_end_utc_ms - rep.window_start_utc_ms) / 1000;
+        println!(
+            "Device: {} ({}) | Day: {} | Window: {} -> {} ({} / {}s)",
+            rep.device_name,
+            rep.summary.device_id,
+            rep.summary.day,
+            dashboard::format_local_time(rep.window_start_utc_ms, tz),
+            dashboard::format_local_time(rep.window_end_utc_ms, tz),
+            dashboard::format_duration(rep.window_end_utc_ms - rep.window_start_utc_ms),
+            span_secs
+        );
+        println!(
+            "Anchors: created_at={} | first_event={} | events={}",
+            dashboard::format_local_time(rep.device_created_at_utc_ms, tz),
+            dashboard::format_local_time(rep.first_event_utc_ms, tz),
+            rep.summary.event_count,
+        );
+        println!(
+            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | agent not running={}s ({}) | missing={}s ({})",
+            rep.summary.observed_secs,
+            dashboard::format_duration(rep.summary.observed_secs * 1000),
+            rep.summary.asleep_secs,
+            dashboard::format_duration(rep.summary.asleep_secs * 1000),
+            rep.summary.agent_stopped_secs,
+            dashboard::format_duration(rep.summary.agent_stopped_secs * 1000),
+            rep.summary.missing_secs,
+            dashboard::format_duration(rep.summary.missing_secs * 1000),
+        );
+        for seg in &rep.segments {
+            let dur_ms = seg.end_utc_ms.saturating_sub(seg.start_utc_ms);
+            let dur_s = dur_ms / 1000;
+            println!(
+                "  {} -> {} | {:<17} | {:>5}s ({:<6}) | {} -> {}",
+                dashboard::format_local_time(seg.start_utc_ms, tz),
+                dashboard::format_local_time(seg.end_utc_ms, tz),
+                seg.category.label(),
+                dur_s,
+                dashboard::format_duration(dur_ms),
+                seg.start_event,
+                seg.end_event,
+            );
+        }
+        println!();
+    }
 }
 
 async fn handle_device_cli(

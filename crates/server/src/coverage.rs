@@ -42,15 +42,63 @@ pub struct ComputedDayCoverage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageCategory {
+    Observed,
+    DeviceAsleepOrOff,
+    AgentNotRunning,
+    Missing,
+}
+
+impl CoverageCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::DeviceAsleepOrOff => "device asleep/off",
+            Self::AgentNotRunning => "agent not running",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainedSegment {
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub category: CoverageCategory,
+    pub start_event: String,
+    pub end_event: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainedDayCoverage {
+    pub summary: ComputedDayCoverage,
+    pub device_name: String,
+    pub device_created_at_utc_ms: i64,
+    pub first_event_utc_ms: i64,
+    pub window_start_utc_ms: i64,
+    pub window_end_utc_ms: i64,
+    pub segments: Vec<ExplainedSegment>,
+}
+
+#[derive(Debug, Clone)]
+struct LabeledInterval {
+    start_ms: i64,
+    end_ms: i64,
+    start_label: String,
+    end_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OffKind {
     DeviceOff,
     AgentStopped,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OpenOff {
     start_ms: i64,
     kind: OffKind,
+    start_label: String,
 }
 
 /// Rebuilds the entire `coverage` cache table from `events` atomically and idempotently.
@@ -64,7 +112,11 @@ pub async fn rebuild_for_device(
     device_id: &str,
     now_utc_ms: i64,
 ) -> Result<usize, sqlx::Error> {
-    let rows = compute_device_coverage(pool, device_id, now_utc_ms).await?;
+    let rows: Vec<ComputedDayCoverage> = explain_device_coverage(pool, device_id, now_utc_ms)
+        .await?
+        .into_iter()
+        .map(|d| d.summary)
+        .collect();
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM coverage WHERE device_id = ?;")
         .bind(device_id)
@@ -83,8 +135,8 @@ pub async fn rebuild_all_at(pool: &SqlitePool, now_utc_ms: i64) -> Result<usize,
 
     let mut all_rows = Vec::new();
     for (device_id,) in &device_ids {
-        let mut rows = compute_device_coverage(pool, device_id, now_utc_ms).await?;
-        all_rows.append(&mut rows);
+        let rows = explain_device_coverage(pool, device_id, now_utc_ms).await?;
+        all_rows.extend(rows.into_iter().map(|d| d.summary));
     }
 
     let mut tx = pool.begin().await?;
@@ -94,6 +146,44 @@ pub async fn rebuild_all_at(pool: &SqlitePool, now_utc_ms: i64) -> Result<usize,
     let count = insert_coverage_rows(&mut tx, &all_rows, now_utc_ms).await?;
     tx.commit().await?;
     Ok(count)
+}
+
+/// Computes explained per-day intervals matching optional device (`id` or `name`) and local `day` filters.
+pub async fn explain_filtered(
+    pool: &SqlitePool,
+    device_filter: Option<&str>,
+    day_filter: Option<&str>,
+    now_utc_ms: i64,
+) -> Result<Vec<ExplainedDayCoverage>, sqlx::Error> {
+    let devices: Vec<(String,)> = if let Some(target) =
+        device_filter.map(str::trim).filter(|s| !s.is_empty())
+    {
+        sqlx::query_as(
+            "SELECT id FROM devices WHERE id = ? OR name = ? ORDER BY created_at_utc_ms ASC;",
+        )
+        .bind(target)
+        .bind(target)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as("SELECT id FROM devices ORDER BY created_at_utc_ms ASC;")
+            .fetch_all(pool)
+            .await?
+    };
+
+    let clean_day = day_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for (device_id,) in &devices {
+        for day_cov in explain_device_coverage(pool, device_id, now_utc_ms).await? {
+            if let Some(target_day) = clean_day
+                && day_cov.summary.day != target_day
+            {
+                continue;
+            }
+            out.push(day_cov);
+        }
+    }
+    Ok(out)
 }
 
 async fn insert_coverage_rows(
@@ -124,11 +214,57 @@ async fn insert_coverage_rows(
     Ok(rows.len())
 }
 
-async fn compute_device_coverage(
+fn format_event_label(ev: &CoverageEventRow) -> String {
+    let meta = serde_json::from_str::<Value>(&ev.metadata).ok();
+    match ev.kind.as_str() {
+        "device_lifecycle" => {
+            let state = meta
+                .as_ref()
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let reason = meta
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(Value::as_str);
+            match reason {
+                Some(r) => format!("device_lifecycle({state}:{r})"),
+                None => format!("device_lifecycle({state})"),
+            }
+        }
+        "app_focus" => {
+            let app = meta
+                .as_ref()
+                .and_then(|v| v.get("app"))
+                .and_then(Value::as_str)
+                .unwrap_or("app");
+            let reason = meta
+                .as_ref()
+                .and_then(|v| v.get("closed_reason"))
+                .and_then(Value::as_str);
+            match reason {
+                Some(r) => format!("app_focus({app}, {r})"),
+                None => format!("app_focus({app})"),
+            }
+        }
+        other => other.to_owned(),
+    }
+}
+
+async fn explain_device_coverage(
     pool: &SqlitePool,
     device_id: &str,
     now_utc_ms: i64,
-) -> Result<Vec<ComputedDayCoverage>, sqlx::Error> {
+) -> Result<Vec<ExplainedDayCoverage>, sqlx::Error> {
+    let dev_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT name, created_at_utc_ms FROM devices WHERE id = ?;")
+            .bind(device_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((device_name, device_created_at_utc_ms)) = dev_row else {
+        return Ok(Vec::new());
+    };
+
     let events = sqlx::query_as::<_, CoverageEventRow>(
         "SELECT kind, start_utc_ms, end_utc_ms, tz_offset_secs, metadata
          FROM events
@@ -143,13 +279,17 @@ async fn compute_device_coverage(
         return Ok(Vec::new());
     }
 
-    let mut observed_raw: Vec<Interval> = Vec::new();
-    let mut asleep_raw: Vec<Interval> = Vec::new();
-    let mut stopped_raw: Vec<Interval> = Vec::new();
+    let first_event_utc_ms = events[0].start_utc_ms;
+    // Coverage starts at the device's first event or registration timestamp, whichever is later.
+    let eval_start_base_ms = first_event_utc_ms.max(device_created_at_utc_ms);
+
+    let mut observed_raw: Vec<LabeledInterval> = Vec::new();
+    let mut asleep_raw: Vec<LabeledInterval> = Vec::new();
+    let mut stopped_raw: Vec<LabeledInterval> = Vec::new();
     let mut day_tz: BTreeMap<Date, i32> = BTreeMap::new();
     let mut day_counts: BTreeMap<Date, i64> = BTreeMap::new();
 
-    let mut last_sample_ms: Option<i64> = None;
+    let mut last_sample: Option<(i64, String)> = None;
     let mut open_off: Option<OpenOff> = None;
 
     for ev in &events {
@@ -162,33 +302,42 @@ async fn compute_device_coverage(
             day_tz.entry(d_end).or_insert(ev.tz_offset_secs);
         }
 
+        let label = format_event_label(ev);
+
         match ev.kind.as_str() {
             "app_focus" | "screen_session" => {
                 if ev.end_utc_ms > ev.start_utc_ms {
-                    observed_raw.push(Interval {
+                    observed_raw.push(LabeledInterval {
                         start_ms: ev.start_utc_ms,
                         end_ms: ev.end_utc_ms,
+                        start_label: label.clone(),
+                        end_label: label,
                     });
                 }
             }
             "system_sample" => {
                 let t = ev.start_utc_ms;
-                match last_sample_ms {
-                    Some(prev) if t >= prev && (t - prev) <= UNEXPLAINED_GAP_THRESHOLD_MS => {
-                        observed_raw.push(Interval {
-                            start_ms: prev,
+                match &last_sample {
+                    Some((prev, prev_label))
+                        if t >= *prev && (t - *prev) <= UNEXPLAINED_GAP_THRESHOLD_MS =>
+                    {
+                        observed_raw.push(LabeledInterval {
+                            start_ms: *prev,
                             end_ms: t,
+                            start_label: prev_label.clone(),
+                            end_label: label.clone(),
                         });
                     }
                     _ => {
-                        // Isolated sample covers one sample interval.
-                        observed_raw.push(Interval {
+                        observed_raw.push(LabeledInterval {
                             start_ms: t.saturating_sub(SAMPLE_INTERVAL_MS),
                             end_ms: t,
+                            start_label: "system_sample(15s window)".to_owned(),
+                            end_label: label.clone(),
                         });
                     }
                 }
-                last_sample_ms = Some(t);
+                last_sample = Some((t, label));
             }
             "device_lifecycle" => {
                 let state = serde_json::from_str::<Value>(&ev.metadata)
@@ -202,31 +351,34 @@ async fn compute_device_coverage(
                                 open_off = Some(OpenOff {
                                     start_ms: ev.start_utc_ms,
                                     kind: OffKind::DeviceOff,
+                                    start_label: label,
                                 });
                             }
                             Some(ref mut off) => {
-                                // OS suspend/shutdown upgrades any prior agent_stop to device asleep/off.
                                 off.kind = OffKind::DeviceOff;
                             }
                         }
-                        last_sample_ms = None;
+                        last_sample = None;
                     }
                     Some("agent_stop") => {
                         if open_off.is_none() {
                             open_off = Some(OpenOff {
                                 start_ms: ev.start_utc_ms,
                                 kind: OffKind::AgentStopped,
+                                start_label: label,
                             });
                         }
-                        last_sample_ms = None;
+                        last_sample = None;
                     }
                     Some("resume") => {
                         if let Some(off) = open_off.take()
                             && ev.start_utc_ms > off.start_ms
                         {
-                            asleep_raw.push(Interval {
+                            asleep_raw.push(LabeledInterval {
                                 start_ms: off.start_ms,
                                 end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label.clone(),
                             });
                             add_spanned_dates(
                                 &mut day_tz,
@@ -235,15 +387,17 @@ async fn compute_device_coverage(
                                 ev.tz_offset_secs,
                             );
                         }
-                        last_sample_ms = Some(ev.start_utc_ms);
+                        last_sample = Some((ev.start_utc_ms, label));
                     }
                     Some("boot") => {
                         if let Some(off) = open_off.take()
                             && ev.start_utc_ms > off.start_ms
                         {
-                            asleep_raw.push(Interval {
+                            asleep_raw.push(LabeledInterval {
                                 start_ms: off.start_ms,
                                 end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label.clone(),
                             });
                             add_spanned_dates(
                                 &mut day_tz,
@@ -252,12 +406,12 @@ async fn compute_device_coverage(
                                 ev.tz_offset_secs,
                             );
                         }
-                        // OS is up from boot until the user logs in and agent_start fires.
                         open_off = Some(OpenOff {
                             start_ms: ev.start_utc_ms,
                             kind: OffKind::AgentStopped,
+                            start_label: label.clone(),
                         });
-                        last_sample_ms = Some(ev.start_utc_ms);
+                        last_sample = Some((ev.start_utc_ms, label));
                     }
                     Some("agent_start") => {
                         if let Some(off) = open_off.take()
@@ -267,9 +421,11 @@ async fn compute_device_coverage(
                                 OffKind::DeviceOff => &mut asleep_raw,
                                 OffKind::AgentStopped => &mut stopped_raw,
                             };
-                            target.push(Interval {
+                            target.push(LabeledInterval {
                                 start_ms: off.start_ms,
                                 end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label.clone(),
                             });
                             add_spanned_dates(
                                 &mut day_tz,
@@ -278,7 +434,7 @@ async fn compute_device_coverage(
                                 ev.tz_offset_secs,
                             );
                         }
-                        last_sample_ms = Some(ev.start_utc_ms);
+                        last_sample = Some((ev.start_utc_ms, label));
                     }
                     _ => {}
                 }
@@ -287,25 +443,33 @@ async fn compute_device_coverage(
         }
     }
 
-    // If the device is currently suspended/stopped up to `now_utc_ms`, classify the open tail.
     if let Some(off) = open_off
         && now_utc_ms > off.start_ms
     {
         let fallback_tz = *day_tz.values().next_back().unwrap_or(&0);
-        let target = match off.kind {
-            OffKind::DeviceOff => &mut asleep_raw,
-            OffKind::AgentStopped => &mut stopped_raw,
+        let (target, end_label) = match off.kind {
+            OffKind::DeviceOff => (&mut asleep_raw, "now (device asleep/off)".to_owned()),
+            OffKind::AgentStopped => (&mut stopped_raw, "now (agent not running)".to_owned()),
         };
-        target.push(Interval {
+        target.push(LabeledInterval {
             start_ms: off.start_ms,
             end_ms: now_utc_ms,
+            start_label: off.start_label,
+            end_label,
         });
         add_spanned_dates(&mut day_tz, off.start_ms, now_utc_ms, fallback_tz);
     }
 
-    let observed_merged = merge_intervals(observed_raw);
-    let asleep_merged = merge_intervals(asleep_raw);
-    let stopped_merged = merge_intervals(stopped_raw);
+    // Ensure the anchor day itself is included even if pre-registration events landed earlier.
+    let anchor_tz = *day_tz.values().next().unwrap_or(&0);
+    let anchor_offset = UtcOffset::from_whole_seconds(anchor_tz).unwrap_or(UtcOffset::UTC);
+    if let Some(anchor_day) = local_date(eval_start_base_ms, anchor_offset) {
+        day_tz.entry(anchor_day).or_insert(anchor_tz);
+    }
+
+    let observed_merged = merge_labeled_intervals(observed_raw);
+    let asleep_merged = merge_labeled_intervals(asleep_raw);
+    let stopped_merged = merge_labeled_intervals(stopped_raw);
 
     let all_days: BTreeSet<Date> = day_tz.keys().copied().collect();
     let mut result = Vec::new();
@@ -317,25 +481,30 @@ async fn compute_device_coverage(
             continue;
         };
 
-        let eval_end_ms = day_end_ms.min(now_utc_ms);
-        if eval_end_ms <= day_start_ms {
+        let window_start_utc_ms = day_start_ms.max(eval_start_base_ms);
+        let window_end_utc_ms = day_end_ms.min(now_utc_ms);
+        if window_end_utc_ms <= window_start_utc_ms {
             continue;
         }
 
-        let span_secs = (eval_end_ms - day_start_ms) / 1000;
-        let obs_in_day = clip_intervals(&observed_merged, day_start_ms, eval_end_ms);
-        let asleep_in_day = clip_intervals(&asleep_merged, day_start_ms, eval_end_ms);
-        let stopped_in_day = clip_intervals(&stopped_merged, day_start_ms, eval_end_ms);
+        let span_secs = (window_end_utc_ms - window_start_utc_ms) / 1000;
+        let obs_in_day =
+            clip_labeled_intervals(&observed_merged, window_start_utc_ms, window_end_utc_ms);
+        let asleep_in_day =
+            clip_labeled_intervals(&asleep_merged, window_start_utc_ms, window_end_utc_ms);
+        let stopped_in_day =
+            clip_labeled_intervals(&stopped_merged, window_start_utc_ms, window_end_utc_ms);
 
-        // Priority order: observed > device asleep/off > agent not running > missing.
-        let asleep_net = subtract_intervals(&asleep_in_day, &obs_in_day);
-        let stopped_minus_obs = subtract_intervals(&stopped_in_day, &obs_in_day);
-        let stopped_net = subtract_intervals(&stopped_minus_obs, &asleep_net);
+        let obs_spans = to_intervals(&obs_in_day);
+        let asleep_net = subtract_labeled_intervals(&asleep_in_day, &obs_spans);
+        let asleep_spans = to_intervals(&asleep_net);
+        let stopped_minus_obs = subtract_labeled_intervals(&stopped_in_day, &obs_spans);
+        let stopped_net = subtract_labeled_intervals(&stopped_minus_obs, &asleep_spans);
 
-        let observed_secs = (total_ms(&obs_in_day) / 1000).min(span_secs);
+        let observed_secs = (total_labeled_ms(&obs_in_day) / 1000).min(span_secs);
         let asleep_secs =
-            (total_ms(&asleep_net) / 1000).min(span_secs.saturating_sub(observed_secs));
-        let agent_stopped_secs = (total_ms(&stopped_net) / 1000).min(
+            (total_labeled_ms(&asleep_net) / 1000).min(span_secs.saturating_sub(observed_secs));
+        let agent_stopped_secs = (total_labeled_ms(&stopped_net) / 1000).min(
             span_secs
                 .saturating_sub(observed_secs)
                 .saturating_sub(asleep_secs),
@@ -345,19 +514,197 @@ async fn compute_device_coverage(
             .saturating_sub(asleep_secs)
             .saturating_sub(agent_stopped_secs);
 
-        result.push(ComputedDayCoverage {
-            device_id: device_id.to_owned(),
-            day: day.to_string(),
-            tz_offset_secs: tz_secs,
-            observed_secs,
-            asleep_secs,
-            agent_stopped_secs,
-            missing_secs,
-            event_count: *day_counts.get(&day).unwrap_or(&0),
+        let segments = build_explained_segments(
+            &obs_in_day,
+            &asleep_net,
+            &stopped_net,
+            window_start_utc_ms,
+            window_end_utc_ms,
+        );
+
+        result.push(ExplainedDayCoverage {
+            summary: ComputedDayCoverage {
+                device_id: device_id.to_owned(),
+                day: day.to_string(),
+                tz_offset_secs: tz_secs,
+                observed_secs,
+                asleep_secs,
+                agent_stopped_secs,
+                missing_secs,
+                event_count: *day_counts.get(&day).unwrap_or(&0),
+            },
+            device_name: device_name.clone(),
+            device_created_at_utc_ms,
+            first_event_utc_ms,
+            window_start_utc_ms,
+            window_end_utc_ms,
+            segments,
         });
     }
 
     Ok(result)
+}
+
+fn to_intervals(items: &[LabeledInterval]) -> Vec<Interval> {
+    items
+        .iter()
+        .map(|iv| Interval {
+            start_ms: iv.start_ms,
+            end_ms: iv.end_ms,
+        })
+        .collect()
+}
+
+fn total_labeled_ms(items: &[LabeledInterval]) -> i64 {
+    items
+        .iter()
+        .map(|iv| iv.end_ms.saturating_sub(iv.start_ms))
+        .sum()
+}
+
+fn merge_labeled_intervals(mut items: Vec<LabeledInterval>) -> Vec<LabeledInterval> {
+    items.retain(|iv| iv.end_ms > iv.start_ms);
+    if items.is_empty() {
+        return items;
+    }
+    items.sort_by_key(|iv| (iv.start_ms, iv.end_ms));
+    let mut merged = vec![items[0].clone()];
+    for iv in items.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+        if iv.start_ms <= last.end_ms {
+            if iv.end_ms >= last.end_ms {
+                last.end_ms = iv.end_ms;
+                last.end_label = iv.end_label;
+            }
+        } else {
+            merged.push(iv);
+        }
+    }
+    merged
+}
+
+fn clip_labeled_intervals(
+    items: &[LabeledInterval],
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<LabeledInterval> {
+    let mut out = Vec::new();
+    for iv in items {
+        let s = iv.start_ms.max(start_ms);
+        let e = iv.end_ms.min(end_ms);
+        if e > s {
+            out.push(LabeledInterval {
+                start_ms: s,
+                end_ms: e,
+                start_label: iv.start_label.clone(),
+                end_label: iv.end_label.clone(),
+            });
+        }
+    }
+    merge_labeled_intervals(out)
+}
+
+fn subtract_labeled_intervals(
+    base: &[LabeledInterval],
+    subtract: &[Interval],
+) -> Vec<LabeledInterval> {
+    let mut result = base.to_vec();
+    for sub in subtract {
+        let mut next = Vec::with_capacity(result.len());
+        for iv in result {
+            if sub.end_ms <= iv.start_ms || sub.start_ms >= iv.end_ms {
+                next.push(iv);
+            } else {
+                if sub.start_ms > iv.start_ms {
+                    next.push(LabeledInterval {
+                        start_ms: iv.start_ms,
+                        end_ms: sub.start_ms,
+                        start_label: iv.start_label.clone(),
+                        end_label: iv.end_label.clone(),
+                    });
+                }
+                if sub.end_ms < iv.end_ms {
+                    next.push(LabeledInterval {
+                        start_ms: sub.end_ms,
+                        end_ms: iv.end_ms,
+                        start_label: iv.start_label.clone(),
+                        end_label: iv.end_label.clone(),
+                    });
+                }
+            }
+        }
+        result = next;
+    }
+    result
+}
+
+fn build_explained_segments(
+    observed: &[LabeledInterval],
+    asleep: &[LabeledInterval],
+    stopped: &[LabeledInterval],
+    window_start_ms: i64,
+    window_end_ms: i64,
+) -> Vec<ExplainedSegment> {
+    let mut all: Vec<ExplainedSegment> = Vec::new();
+    for iv in observed {
+        all.push(ExplainedSegment {
+            start_utc_ms: iv.start_ms,
+            end_utc_ms: iv.end_ms,
+            category: CoverageCategory::Observed,
+            start_event: iv.start_label.clone(),
+            end_event: iv.end_label.clone(),
+        });
+    }
+    for iv in asleep {
+        all.push(ExplainedSegment {
+            start_utc_ms: iv.start_ms,
+            end_utc_ms: iv.end_ms,
+            category: CoverageCategory::DeviceAsleepOrOff,
+            start_event: iv.start_label.clone(),
+            end_event: iv.end_label.clone(),
+        });
+    }
+    for iv in stopped {
+        all.push(ExplainedSegment {
+            start_utc_ms: iv.start_ms,
+            end_utc_ms: iv.end_ms,
+            category: CoverageCategory::AgentNotRunning,
+            start_event: iv.start_label.clone(),
+            end_event: iv.end_label.clone(),
+        });
+    }
+    all.sort_by_key(|s| (s.start_utc_ms, s.end_utc_ms));
+
+    let mut partitioned = Vec::with_capacity(all.len() + 2);
+    let mut cursor = window_start_ms;
+    let mut prev_label = "window_start".to_owned();
+
+    for seg in all {
+        if seg.start_utc_ms > cursor {
+            partitioned.push(ExplainedSegment {
+                start_utc_ms: cursor,
+                end_utc_ms: seg.start_utc_ms,
+                category: CoverageCategory::Missing,
+                start_event: prev_label.clone(),
+                end_event: seg.start_event.clone(),
+            });
+        }
+        prev_label = seg.end_event.clone();
+        cursor = seg.end_utc_ms.max(cursor);
+        partitioned.push(seg);
+    }
+
+    if window_end_ms > cursor {
+        partitioned.push(ExplainedSegment {
+            start_utc_ms: cursor,
+            end_utc_ms: window_end_ms,
+            category: CoverageCategory::Missing,
+            start_event: prev_label,
+            end_event: "window_end".to_owned(),
+        });
+    }
+
+    partitioned
 }
 
 fn add_spanned_dates(
@@ -391,70 +738,6 @@ fn local_day_bounds_utc_ms(day: Date, offset: UtcOffset) -> Option<(i64, i64)> {
     let start_ms = (start.unix_timestamp_nanos() / 1_000_000) as i64;
     let end_ms = (end.unix_timestamp_nanos() / 1_000_000) as i64;
     Some((start_ms, end_ms))
-}
-
-pub fn merge_intervals(mut intervals: Vec<Interval>) -> Vec<Interval> {
-    intervals.retain(|iv| iv.end_ms > iv.start_ms);
-    if intervals.is_empty() {
-        return intervals;
-    }
-    intervals.sort_by_key(|iv| (iv.start_ms, iv.end_ms));
-    let mut merged = vec![intervals[0]];
-    for iv in intervals.into_iter().skip(1) {
-        let last = merged.last_mut().unwrap();
-        if iv.start_ms <= last.end_ms {
-            last.end_ms = last.end_ms.max(iv.end_ms);
-        } else {
-            merged.push(iv);
-        }
-    }
-    merged
-}
-
-fn clip_intervals(intervals: &[Interval], start_ms: i64, end_ms: i64) -> Vec<Interval> {
-    let mut out = Vec::new();
-    for iv in intervals {
-        let s = iv.start_ms.max(start_ms);
-        let e = iv.end_ms.min(end_ms);
-        if e > s {
-            out.push(Interval {
-                start_ms: s,
-                end_ms: e,
-            });
-        }
-    }
-    merge_intervals(out)
-}
-
-fn subtract_intervals(base: &[Interval], subtract: &[Interval]) -> Vec<Interval> {
-    let mut result = base.to_vec();
-    for sub in subtract {
-        let mut next = Vec::with_capacity(result.len());
-        for iv in result {
-            if sub.end_ms <= iv.start_ms || sub.start_ms >= iv.end_ms {
-                next.push(iv);
-            } else {
-                if sub.start_ms > iv.start_ms {
-                    next.push(Interval {
-                        start_ms: iv.start_ms,
-                        end_ms: sub.start_ms,
-                    });
-                }
-                if sub.end_ms < iv.end_ms {
-                    next.push(Interval {
-                        start_ms: sub.end_ms,
-                        end_ms: iv.end_ms,
-                    });
-                }
-            }
-        }
-        result = next;
-    }
-    result
-}
-
-fn total_ms(intervals: &[Interval]) -> i64 {
-    intervals.iter().map(|iv| iv.end_ms - iv.start_ms).sum()
 }
 
 #[cfg(test)]
@@ -529,6 +812,13 @@ mod tests {
         let d2 = Date::from_calendar_date(2026, time::Month::December, 2).unwrap();
         let (d1_start, _) = local_day_bounds_utc_ms(d1, UtcOffset::UTC).unwrap();
         let (d2_start, d2_end) = local_day_bounds_utc_ms(d2, UtcOffset::UTC).unwrap();
+
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(d1_start)
+            .bind(&dev.id)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Day 1:
         // - Observed active app focus from 22:00 to 23:00 (3600s)
@@ -654,11 +944,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(rows.len(), 2);
-        // Day 1: 3600s observed (22:00..23:00), 3600s asleep (23:00..24:00), rest missing (79200s)
+        // Day 1 starts at 22:00 (first event): 3600s observed (22:00..23:00) + 3600s asleep (23:00..24:00) = 7200s total, 0s missing
         assert_eq!(rows[0].0, "2026-12-01");
         assert_eq!(rows[0].1, 3600);
         assert_eq!(rows[0].2, 3600);
-        assert_eq!(rows[0].3, 86400 - 7200);
+        assert_eq!(rows[0].3, 0);
 
         // Day 2: 3615s observed (15s sample + 3600s app_focus), 25200s asleep (00:00..07:00),
         //        rest missing (includes the 07:00:15..09:00:00 crash gap + 10:00..24:00)
@@ -691,6 +981,13 @@ mod tests {
 
         let d = Date::from_calendar_date(2026, time::Month::December, 3).unwrap();
         let (d_start, d_end) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(d_start)
+            .bind(&dev.id)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // 01:00..03:00 (2h): agent_stop (clean_exit) -> agent_start while OS stayed up => agent not running
         let t1 = d_start + 3600 * 1000;
@@ -810,7 +1107,143 @@ mod tests {
         assert_eq!(asleep, 7 * 3600);
         // 2h agent_stop->agent_start + 60s boot->agent_start (login wait)
         assert_eq!(agent_stopped, 2 * 3600 + 60);
-        assert_eq!(observed + asleep + agent_stopped + missing, 86400);
+        // Day coverage starts at first event (01:00), so day span is 23h (82800s), not 24h.
+        assert_eq!(observed + asleep + agent_stopped + missing, 23 * 3600);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn coverage_starts_at_device_first_event_or_created_at_and_explains_intervals() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_coverage_1540_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let dev = devices::create_device(&pool, "g15-windows", DeviceKind::Laptop)
+            .await
+            .unwrap();
+
+        // Device registered at 15:40 UTC on 2026-12-06; first event occurs after, while a pre-registration
+        // OS boot event at 09:00 must NOT inflate day span or missing/agent_stopped before 15:40.
+        let d = Date::from_calendar_date(2026, time::Month::December, 6).unwrap();
+        let (d_start, _) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+        let reg_1540 = d_start + (15 * 3600 + 40 * 60) * 1000;
+        let boot_0900 = d_start + 9 * 3600 * 1000;
+        let focus_1600 = d_start + 16 * 3600 * 1000;
+        let suspend_1600 = focus_1600;
+        let resume_1617_46 = suspend_1600 + 1066 * 1000;
+        let eval_1640 = reg_1540 + 3600 * 1000;
+
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(reg_1540)
+            .bind(&dev.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        insert_event(
+            &pool,
+            "r0",
+            "e0",
+            &dev.id,
+            1,
+            "device_lifecycle",
+            boot_0900,
+            boot_0900,
+            0,
+            "{\"state\":\"boot\",\"reason\":\"os_uptime\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r1",
+            "e1",
+            &dev.id,
+            2,
+            "device_lifecycle",
+            reg_1540,
+            reg_1540,
+            0,
+            "{\"state\":\"agent_start\"}",
+        )
+        .await;
+        // 15:40..16:00 observed (1200s)
+        insert_event(
+            &pool,
+            "r2",
+            "e2",
+            &dev.id,
+            3,
+            "app_focus",
+            reg_1540,
+            focus_1600,
+            0,
+            "{\"app\":\"Code.exe\",\"closed_reason\":\"suspend\"}",
+        )
+        .await;
+        // 16:00:00..16:17:46 device asleep/off (1066s)
+        insert_event(
+            &pool,
+            "r3",
+            "e3",
+            &dev.id,
+            4,
+            "device_lifecycle",
+            suspend_1600,
+            suspend_1600,
+            0,
+            "{\"state\":\"suspend\",\"reason\":\"power_notify\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r4",
+            "e4",
+            &dev.id,
+            5,
+            "device_lifecycle",
+            resume_1617_46,
+            resume_1617_46,
+            0,
+            "{\"state\":\"resume\",\"reason\":\"gap_secs:1066\"}",
+        )
+        .await;
+
+        rebuild_all_at(&pool, eval_1640).await.unwrap();
+        let explained = explain_filtered(&pool, Some("g15-windows"), Some("2026-12-06"), eval_1640)
+            .await
+            .unwrap();
+        assert_eq!(explained.len(), 1);
+        let day_rep = &explained[0];
+        assert_eq!(day_rep.window_start_utc_ms, reg_1540);
+        assert_eq!(day_rep.window_end_utc_ms, eval_1640);
+        // Day total starts at 15:40 -> evaluated up to 16:40 = 3600s total (never 00:00 or 09:00).
+        assert_eq!(
+            day_rep.summary.observed_secs
+                + day_rep.summary.asleep_secs
+                + day_rep.summary.agent_stopped_secs
+                + day_rep.summary.missing_secs,
+            3600
+        );
+        assert_eq!(day_rep.summary.observed_secs, 1200);
+        assert_eq!(day_rep.summary.asleep_secs, 1066);
+        assert_eq!(day_rep.summary.agent_stopped_secs, 0);
+        assert_eq!(day_rep.summary.missing_secs, 3600 - 1200 - 1066);
+
+        assert_eq!(day_rep.segments.len(), 3);
+        assert_eq!(day_rep.segments[0].category, CoverageCategory::Observed);
+        assert_eq!(day_rep.segments[1].category, CoverageCategory::DeviceAsleepOrOff);
+        assert!(day_rep.segments[1].start_event.contains("suspend"));
+        assert!(day_rep.segments[1].end_event.contains("resume"));
+        assert_eq!(day_rep.segments[2].category, CoverageCategory::Missing);
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

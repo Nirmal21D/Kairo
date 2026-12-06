@@ -348,7 +348,7 @@ fn render_event_card(merged: &MergedEvent) -> Markup {
     }
 }
 
-fn format_local_time(utc_ms: i64, tz_offset_secs: i32) -> String {
+pub(crate) fn format_local_time(utc_ms: i64, tz_offset_secs: i32) -> String {
     let Ok(utc_dt) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(utc_ms) * 1_000_000)
     else {
         return format!("{utc_ms}ms");
@@ -363,7 +363,7 @@ fn format_local_time(utc_ms: i64, tz_offset_secs: i32) -> String {
     local_dt.format(&fmt).unwrap_or_else(|_| local_dt.to_string())
 }
 
-fn format_duration(duration_ms: i64) -> String {
+pub(crate) fn format_duration(duration_ms: i64) -> String {
     if duration_ms < 1000 {
         format!("{duration_ms}ms")
     } else if duration_ms < 60_000 {
