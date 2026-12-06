@@ -3,7 +3,7 @@
 Ideas and future phases intentionally deferred out of Phase 0 and Phase 1 so the foundation stays small and focused.
 
 ## Deferred Data Sources (Phase 7+)
-- Steps and sleep (pending phone OS and band confirmation: Health Connect or export tool)
+- Steps from Galaxy A33 5G (via Samsung Health / Health Connect) and sleep as a rough inferred estimate from overnight screen-off periods (no smartwatch; heart rate / sleep stages / workouts dropped)
 - GitHub activity
 - Google Calendar
 - Steam

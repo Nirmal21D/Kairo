@@ -28,7 +28,9 @@ This file replaces the static planning PDFs as the living record of architectura
 - **Windows laptop agent execution (Phase 3):** Run via **Windows Task Scheduler (`At log on` in the user session)** compiled with `#![windows_subsystem = "windows"]` (not a Session 0 Windows Service, so active foreground app and idle time are readable with no console window). Disable Task Scheduler's default "stop on battery" and "3-day execution limit" settings, enable "restart on failure", and write agent logs to a file. (Expected limitation: only collects while logged into Windows.)
 
 ## Open Decisions
-- **Phase 4 phone collector:** Custom Kotlin collector (`UsageStatsManager` + `WorkManager`) vs. ActivityWatch Android importer first (decide before Phase 4).
+- **Phase 4 phone collector:** Custom Kotlin collector (`UsageStatsManager` + `WorkManager`, plus Health Connect steps later) vs. ActivityWatch Android importer first (decide before Phase 4).
 - **Phase 5 dashboard direction:** Keep server-rendered **Maud + htmx** (current hard constraint) vs. relaxing that constraint to build a static React frontend over the JSON API (decide before Phase 5).
 - **Phase 5 doomscroll tracker:** Which apps count as doomscrolling and the session-length threshold.
-- **Phase 7+ steps & sleep:** Fitness band / Health Connect source.
+
+## Confirmed Future Scope (No Smartwatch / No Extra Cost)
+- **Steps & sleep (Phase 7+):** No wearable/band. Steps come from the Galaxy A33 5G phone sensor via Samsung Health / Health Connect (noting it undercounts when the phone sits on a desk). Sleep is a rough inferred estimate from overnight screen-off/no-unlock stretches, explicitly labeled as an estimate. Heart rate, sleep stages, and workout tracking are dropped.
