@@ -14,6 +14,10 @@ pub const SAMPLE_INTERVAL_MS: i64 = SAMPLE_INTERVAL_SECS * 1000;
 /// with no `suspend`/`shutdown`/`agent_stop` explanation.
 pub const UNEXPLAINED_GAP_THRESHOLD_MS: i64 = SAMPLE_INTERVAL_MS * 3;
 
+/// Noise threshold: gaps shorter than 2 seconds (e.g. 474ms between a `system_sample` and
+/// `suspend`) are absorbed instead of emitted as noisy sub-2s `missing` intervals.
+pub const MIN_MISSING_GAP_MS: i64 = 2_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
     pub start_ms: i64,
@@ -541,26 +545,6 @@ async fn explain_device_coverage(
         let stopped_minus_asleep = subtract_labeled_intervals(&stopped_minus_obs, &asleep_spans);
         let stopped_net = subtract_labeled_intervals(&stopped_minus_asleep, &paused_spans);
 
-        let observed_secs = (total_labeled_ms(&obs_in_day) / 1000).min(span_secs);
-        let asleep_secs =
-            (total_labeled_ms(&asleep_net) / 1000).min(span_secs.saturating_sub(observed_secs));
-        let paused_secs = (total_labeled_ms(&paused_net) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs),
-        );
-        let agent_stopped_secs = (total_labeled_ms(&stopped_net) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs)
-                .saturating_sub(paused_secs),
-        );
-        let raw_missing_secs = span_secs
-            .saturating_sub(observed_secs)
-            .saturating_sub(asleep_secs)
-            .saturating_sub(paused_secs)
-            .saturating_sub(agent_stopped_secs);
-
         let is_live_tail = window_end_utc_ms == now_utc_ms && window_end_utc_ms < day_end_ms;
         let segments = build_explained_segments(
             &obs_in_day,
@@ -572,14 +556,38 @@ async fn explain_device_coverage(
             is_live_tail,
         );
 
+        let sum_ms = |cat: CoverageCategory| -> i64 {
+            segments
+                .iter()
+                .filter(|s| s.category == cat)
+                .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
+                .sum()
+        };
+
+        let observed_secs = (sum_ms(CoverageCategory::Observed) / 1000).min(span_secs);
+        let asleep_secs = (sum_ms(CoverageCategory::DeviceAsleepOrOff) / 1000)
+            .min(span_secs.saturating_sub(observed_secs));
+        let paused_secs = (sum_ms(CoverageCategory::Paused) / 1000).min(
+            span_secs
+                .saturating_sub(observed_secs)
+                .saturating_sub(asleep_secs),
+        );
+        let agent_stopped_secs = (sum_ms(CoverageCategory::AgentNotRunning) / 1000).min(
+            span_secs
+                .saturating_sub(observed_secs)
+                .saturating_sub(asleep_secs)
+                .saturating_sub(paused_secs),
+        );
+        let raw_missing_secs = span_secs
+            .saturating_sub(observed_secs)
+            .saturating_sub(asleep_secs)
+            .saturating_sub(paused_secs)
+            .saturating_sub(agent_stopped_secs);
+
         let has_missing_seg = segments
             .iter()
             .any(|s| s.category == CoverageCategory::Missing);
-        let pending_ms: i64 = segments
-            .iter()
-            .filter(|s| s.category == CoverageCategory::Pending)
-            .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
-            .sum();
+        let pending_ms = sum_ms(CoverageCategory::Pending);
         let (pending_secs, missing_secs) = if pending_ms > 0 {
             if !has_missing_seg {
                 (raw_missing_secs, 0)
@@ -587,6 +595,8 @@ async fn explain_device_coverage(
                 let p = (pending_ms / 1000).min(raw_missing_secs);
                 (p, raw_missing_secs.saturating_sub(p))
             }
+        } else if !has_missing_seg {
+            (0, 0)
         } else {
             (0, raw_missing_secs)
         };
@@ -624,13 +634,6 @@ fn to_intervals(items: &[LabeledInterval]) -> Vec<Interval> {
             end_ms: iv.end_ms,
         })
         .collect()
-}
-
-fn total_labeled_ms(items: &[LabeledInterval]) -> i64 {
-    items
-        .iter()
-        .map(|iv| iv.end_ms.saturating_sub(iv.start_ms))
-        .sum()
 }
 
 fn merge_labeled_intervals(mut items: Vec<LabeledInterval>) -> Vec<LabeledInterval> {
@@ -761,15 +764,23 @@ fn build_explained_segments(
     let mut cursor = window_start_ms;
     let mut prev_label = "window_start".to_owned();
 
-    for seg in all {
+    for mut seg in all {
         if seg.start_utc_ms > cursor {
-            partitioned.push(ExplainedSegment {
-                start_utc_ms: cursor,
-                end_utc_ms: seg.start_utc_ms,
-                category: CoverageCategory::Missing,
-                start_event: prev_label.clone(),
-                end_event: seg.start_event.clone(),
-            });
+            let gap_ms = seg.start_utc_ms - cursor;
+            if gap_ms >= MIN_MISSING_GAP_MS {
+                partitioned.push(ExplainedSegment {
+                    start_utc_ms: cursor,
+                    end_utc_ms: seg.start_utc_ms,
+                    category: CoverageCategory::Missing,
+                    start_event: prev_label.clone(),
+                    end_event: seg.start_event.clone(),
+                });
+            } else if let Some(prev) = partitioned.last_mut() {
+                // Absorb sub-2s interior noise gaps (e.g. 474ms sample->suspend) into previous segment.
+                prev.end_utc_ms = seg.start_utc_ms;
+            } else {
+                seg.start_utc_ms = cursor;
+            }
         }
         prev_label = seg.end_event.clone();
         cursor = seg.end_utc_ms.max(cursor);
@@ -778,22 +789,25 @@ fn build_explained_segments(
 
     if window_end_ms > cursor {
         let trailing_ms = window_end_ms - cursor;
-        let is_pending = is_live_tail && trailing_ms <= UNEXPLAINED_GAP_THRESHOLD_MS;
-        partitioned.push(ExplainedSegment {
-            start_utc_ms: cursor,
-            end_utc_ms: window_end_ms,
-            category: if is_pending {
-                CoverageCategory::Pending
-            } else {
-                CoverageCategory::Missing
-            },
-            start_event: prev_label,
-            end_event: if is_pending {
-                "now (pending)".to_owned()
-            } else {
-                "window_end".to_owned()
-            },
-        });
+        if is_live_tail && trailing_ms <= UNEXPLAINED_GAP_THRESHOLD_MS {
+            partitioned.push(ExplainedSegment {
+                start_utc_ms: cursor,
+                end_utc_ms: window_end_ms,
+                category: CoverageCategory::Pending,
+                start_event: prev_label,
+                end_event: "now (pending)".to_owned(),
+            });
+        } else if trailing_ms >= MIN_MISSING_GAP_MS {
+            partitioned.push(ExplainedSegment {
+                start_utc_ms: cursor,
+                end_utc_ms: window_end_ms,
+                category: CoverageCategory::Missing,
+                start_event: prev_label,
+                end_event: "window_end".to_owned(),
+            });
+        } else if let Some(prev) = partitioned.last_mut() {
+            prev.end_utc_ms = window_end_ms;
+        }
     }
 
     partitioned
@@ -1647,6 +1661,116 @@ mod tests {
         assert_eq!(explained[0].segments[2].category, CoverageCategory::AgentNotRunning);
         assert_eq!(explained[0].segments[3].category, CoverageCategory::DeviceAsleepOrOff);
 
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn ignores_missing_gaps_under_2s_noise_threshold() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_coverage_noise_gap_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let dev = devices::create_device(&pool, "g15-windows", DeviceKind::Laptop)
+            .await
+            .unwrap();
+
+        let d = Date::from_calendar_date(2026, time::Month::December, 6).unwrap();
+        let (d_start, d_end) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+        let t0 = d_start + 17 * 3600 * 1000;
+        let t_sample = t0 + 15_000;
+        // 474ms after system_sample -> suspend (must be ignored, not shown as missing!)
+        let t_suspend = t_sample + 474;
+        let t_resume = t_suspend + 60_000;
+        // Genuine 2.5s missing gap (>= 2s threshold) before next app_focus session
+        let t_focus_start = t_resume + 2_500;
+        let t_focus_end = t_focus_start + 15_000;
+
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(t0)
+            .bind(&dev.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        insert_event(&pool, "r1", "e1", &dev.id, 1, "system_sample", t0, t0, 0, "{}").await;
+        insert_event(&pool, "r2", "e2", &dev.id, 2, "system_sample", t_sample, t_sample, 0, "{}").await;
+        insert_event(
+            &pool,
+            "r3",
+            "e3",
+            &dev.id,
+            3,
+            "device_lifecycle",
+            t_suspend,
+            t_suspend,
+            0,
+            "{\"state\":\"suspend\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r4",
+            "e4",
+            &dev.id,
+            4,
+            "device_lifecycle",
+            t_resume,
+            t_resume,
+            0,
+            "{\"state\":\"resume\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r5",
+            "e5",
+            &dev.id,
+            5,
+            "app_focus",
+            t_focus_start,
+            t_focus_end,
+            0,
+            "{\"app\":\"code.exe\"}",
+        )
+        .await;
+
+        let explained = explain_filtered(&pool, Some("g15-windows"), Some("2026-12-06"), t_focus_end)
+            .await
+            .unwrap();
+        assert_eq!(explained.len(), 1);
+        let segs = &explained[0].segments;
+
+        // Only the 2.5s missing gap after resume should exist; the 474ms sample->suspend gap is ignored!
+        let missing_segs: Vec<&ExplainedSegment> = segs
+            .iter()
+            .filter(|s| s.category == CoverageCategory::Missing)
+            .collect();
+        assert_eq!(missing_segs.len(), 1);
+        assert_eq!(missing_segs[0].start_utc_ms, t_resume);
+        assert_eq!(missing_segs[0].end_utc_ms, t_resume + 2_500);
+        assert_eq!(explained[0].summary.missing_secs, 2);
+
+        // And when there are no gaps >= 2s (evaluate right up to t_resume on completed boundary):
+        let clean = explain_filtered(&pool, Some("g15-windows"), Some("2026-12-06"), t_resume)
+            .await
+            .unwrap();
+        assert!(
+            !clean[0]
+                .segments
+                .iter()
+                .any(|s| s.category == CoverageCategory::Missing)
+        );
+        assert_eq!(clean[0].summary.missing_secs, 0);
+
+        let _ = d_end;
         pool.close().await;
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
