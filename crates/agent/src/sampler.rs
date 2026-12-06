@@ -1,0 +1,526 @@
+use serde_json::{Map, Value, json};
+use telemetry_core::{IngestEvent, LifecycleState};
+use ulid::Ulid;
+
+/// Event ready to be assigned a monotonic `seq` and persisted into `LocalQueue`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingEvent {
+    pub source: String,
+    pub kind: String,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub tz_offset_secs: i32,
+    pub value: Option<f64>,
+    pub metadata: Map<String, Value>,
+}
+
+impl PendingEvent {
+    pub fn into_ingest_event(&self, seq: i64) -> IngestEvent {
+        IngestEvent {
+            seq,
+            source: self.source.clone(),
+            kind: self.kind.clone(),
+            start_utc_ms: self.start_utc_ms,
+            end_utc_ms: self.end_utc_ms,
+            tz_offset_secs: self.tz_offset_secs,
+            value: self.value,
+            metadata: self.metadata.clone(),
+        }
+    }
+}
+
+/// Top-process summary (executable name, CPU%, RAM MB only — never path or cmdline).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopProcess {
+    pub name: String,
+    pub cpu_pct: f64,
+    pub ram_mb: f64,
+}
+
+/// Snapshot of system metrics & agent self-overhead captured on a sampling tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemSnapshot {
+    pub cpu_pct: f64,
+    pub ram_used_mb: f64,
+    pub ram_total_mb: f64,
+    pub disk_read_kb_s: f64,
+    pub disk_write_kb_s: f64,
+    pub temp_c: Option<f64>,
+    pub top_processes: Vec<TopProcess>,
+    pub agent_cpu_pct: f64,
+    pub agent_ram_mb: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SamplerConfig {
+    pub flush_interval_ms: i64,
+    pub idle_threshold_ms: u64,
+    pub system_sample_interval_ms: i64,
+    pub sleep_jump_threshold_ms: i64,
+    pub slowdown_cpu_pct: f64,
+    pub slowdown_temp_c: f64,
+    pub slowdown_ram_pct: f64,
+    pub low_freq_proc_every_n: u32,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            flush_interval_ms: 60_000,
+            idle_threshold_ms: 120_000, // 2 minutes default
+            system_sample_interval_ms: 15_000,
+            sleep_jump_threshold_ms: 15_000,
+            slowdown_cpu_pct: 80.0,
+            slowdown_temp_c: 85.0,
+            slowdown_ram_pct: 90.0,
+            low_freq_proc_every_n: 20, // ~5 minutes at 15s cadence
+        }
+    }
+}
+
+pub struct TickInput {
+    pub now_wall_ms: i64,
+    pub tz_offset_secs: i32,
+    pub mono_elapsed_ms: i64,
+    pub active_app: Option<String>,
+    pub idle_ms: u64,
+    pub is_locked: bool,
+    pub metrics: SystemSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct OpenSession {
+    session_id: String,
+    app: String,
+    start_utc_ms: i64,
+    tz_offset_secs: i32,
+}
+
+/// Deterministic state machine for Option A sampling:
+/// merges consecutive same-app ticks up to 60s, closes sessions cleanly at
+/// suspend/lock/idle time, and emits slowdown-triggered system samples.
+pub struct ActivityTracker {
+    cfg: SamplerConfig,
+    open_session: Option<OpenSession>,
+    last_wall_ms: Option<i64>,
+    last_system_sample_ms: Option<i64>,
+    normal_samples_since_procs: u32,
+}
+
+impl ActivityTracker {
+    pub fn new(cfg: SamplerConfig) -> Self {
+        Self {
+            cfg,
+            open_session: None,
+            last_wall_ms: None,
+            last_system_sample_ms: None,
+            normal_samples_since_procs: 0,
+        }
+    }
+
+    /// Emits the initial `agent_start` lifecycle event.
+    pub fn startup_event(&self, now_wall_ms: i64, tz_offset_secs: i32) -> PendingEvent {
+        lifecycle_event(
+            LifecycleState::AgentStart,
+            now_wall_ms,
+            tz_offset_secs,
+            None,
+            Some(env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    /// Advances the tracker by one sampling tick and returns events to enqueue.
+    pub fn on_tick(&mut self, input: TickInput) -> Vec<PendingEvent> {
+        let mut out = Vec::new();
+
+        // 1. Detect sleep/suspend via monotonic vs wall clock divergence.
+        //    Close any open app_focus session at `prev_wall` (suspend time), NOT resume time!
+        if let Some(prev_wall) = self.last_wall_ms {
+            let wall_delta = input.now_wall_ms.saturating_sub(prev_wall);
+            let jump = wall_delta.saturating_sub(input.mono_elapsed_ms);
+            if jump > self.cfg.sleep_jump_threshold_ms {
+                if let Some(sess) = self.open_session.take() {
+                    out.push(build_app_focus(&sess, prev_wall, "suspend"));
+                }
+                let gap_secs = wall_delta / 1000;
+                out.push(lifecycle_event(
+                    LifecycleState::Suspend,
+                    prev_wall,
+                    input.tz_offset_secs,
+                    Some("clock_jump"),
+                    None,
+                ));
+                out.push(lifecycle_event(
+                    LifecycleState::Resume,
+                    input.now_wall_ms,
+                    input.tz_offset_secs,
+                    Some(&format!("gap_secs:{gap_secs}")),
+                    None,
+                ));
+            }
+        }
+
+        // 2. Handle workstation lock or idle threshold before updating active sessions.
+        if input.is_locked {
+            if let Some(sess) = self.open_session.take() {
+                out.push(build_app_focus(&sess, input.now_wall_ms, "lock"));
+            }
+        } else if input.idle_ms >= self.cfg.idle_threshold_ms {
+            if let Some(sess) = self.open_session.take() {
+                let close_at = self.last_wall_ms.unwrap_or(input.now_wall_ms).max(sess.start_utc_ms);
+                out.push(build_app_focus(&sess, close_at, "idle"));
+            }
+        } else {
+            // Active, unlocked user session.
+            match (self.open_session.as_mut(), input.active_app.as_deref()) {
+                (Some(sess), Some(app)) if sess.app == app => {
+                    if input.now_wall_ms.saturating_sub(sess.start_utc_ms)
+                        >= self.cfg.flush_interval_ms
+                    {
+                        out.push(build_app_focus(sess, input.now_wall_ms, "flush"));
+                        sess.start_utc_ms = input.now_wall_ms;
+                        sess.tz_offset_secs = input.tz_offset_secs;
+                    }
+                }
+                (Some(_), Some(new_app)) => {
+                    let prev = self.open_session.take().unwrap();
+                    out.push(build_app_focus(&prev, input.now_wall_ms, "app_switch"));
+                    self.open_session = Some(OpenSession {
+                        session_id: Ulid::new().to_string(),
+                        app: new_app.to_owned(),
+                        start_utc_ms: input.now_wall_ms,
+                        tz_offset_secs: input.tz_offset_secs,
+                    });
+                }
+                (Some(_), None) => {
+                    let prev = self.open_session.take().unwrap();
+                    out.push(build_app_focus(&prev, input.now_wall_ms, "app_switch"));
+                }
+                (None, Some(new_app)) => {
+                    self.open_session = Some(OpenSession {
+                        session_id: Ulid::new().to_string(),
+                        app: new_app.to_owned(),
+                        start_utc_ms: input.now_wall_ms,
+                        tz_offset_secs: input.tz_offset_secs,
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+
+        // 3. Emit system_sample at 15s cadence, or immediately at 5s when slowing down.
+        let ram_pct = if input.metrics.ram_total_mb > 0.0 {
+            (input.metrics.ram_used_mb / input.metrics.ram_total_mb) * 100.0
+        } else {
+            0.0
+        };
+        let is_slowdown = input.metrics.cpu_pct >= self.cfg.slowdown_cpu_pct
+            || input
+                .metrics
+                .temp_c
+                .is_some_and(|t| t >= self.cfg.slowdown_temp_c)
+            || ram_pct >= self.cfg.slowdown_ram_pct;
+
+        let due = self
+            .last_system_sample_ms
+            .is_none_or(|last| input.now_wall_ms.saturating_sub(last) >= self.cfg.system_sample_interval_ms);
+
+        if is_slowdown || due {
+            let include_procs = if is_slowdown {
+                self.normal_samples_since_procs = 0;
+                true
+            } else {
+                self.normal_samples_since_procs = self.normal_samples_since_procs.saturating_add(1);
+                if self.normal_samples_since_procs >= self.cfg.low_freq_proc_every_n {
+                    self.normal_samples_since_procs = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            out.push(build_system_sample(
+                input.now_wall_ms,
+                input.tz_offset_secs,
+                &input.metrics,
+                is_slowdown,
+                include_procs,
+            ));
+            self.last_system_sample_ms = Some(input.now_wall_ms);
+        }
+
+        self.last_wall_ms = Some(input.now_wall_ms);
+        out
+    }
+
+    /// Closes any open `app_focus` session cleanly and returns final shutdown events.
+    pub fn flush_shutdown(&mut self, now_wall_ms: i64, tz_offset_secs: i32) -> Vec<PendingEvent> {
+        let mut out = Vec::new();
+        if let Some(sess) = self.open_session.take() {
+            out.push(build_app_focus(&sess, now_wall_ms, "shutdown"));
+        }
+        out.push(lifecycle_event(
+            LifecycleState::AgentStop,
+            now_wall_ms,
+            tz_offset_secs,
+            Some("clean_exit"),
+            None,
+        ));
+        out
+    }
+}
+
+fn build_app_focus(sess: &OpenSession, end_utc_ms: i64, closed_reason: &str) -> PendingEvent {
+    let end = end_utc_ms.max(sess.start_utc_ms);
+    let duration_secs = (end - sess.start_utc_ms) as f64 / 1000.0;
+    let mut metadata = Map::new();
+    metadata.insert("app".to_owned(), json!(sess.app));
+    metadata.insert("session_id".to_owned(), json!(sess.session_id));
+    metadata.insert("closed_reason".to_owned(), json!(closed_reason));
+    metadata.insert("merged".to_owned(), json!(true));
+    metadata.insert("idle".to_owned(), json!(false));
+
+    PendingEvent {
+        source: "laptop".to_owned(),
+        kind: "app_focus".to_owned(),
+        start_utc_ms: sess.start_utc_ms,
+        end_utc_ms: end,
+        tz_offset_secs: sess.tz_offset_secs,
+        value: Some(duration_secs),
+        metadata,
+    }
+}
+
+fn build_system_sample(
+    now_wall_ms: i64,
+    tz_offset_secs: i32,
+    metrics: &SystemSnapshot,
+    slowdown: bool,
+    include_procs: bool,
+) -> PendingEvent {
+    let mut metadata = Map::new();
+    metadata.insert("cpu_pct".to_owned(), json!(round2(metrics.cpu_pct)));
+    metadata.insert("ram_used_mb".to_owned(), json!(round2(metrics.ram_used_mb)));
+    metadata.insert("ram_total_mb".to_owned(), json!(round2(metrics.ram_total_mb)));
+    metadata.insert(
+        "disk_read_kb_s".to_owned(),
+        json!(round2(metrics.disk_read_kb_s)),
+    );
+    metadata.insert(
+        "disk_write_kb_s".to_owned(),
+        json!(round2(metrics.disk_write_kb_s)),
+    );
+    if let Some(temp) = metrics.temp_c {
+        metadata.insert("temp_c".to_owned(), json!(round2(temp)));
+    }
+    metadata.insert("slowdown".to_owned(), json!(slowdown));
+    metadata.insert("agent_cpu_pct".to_owned(), json!(round2(metrics.agent_cpu_pct)));
+    metadata.insert("agent_ram_mb".to_owned(), json!(round2(metrics.agent_ram_mb)));
+
+    if include_procs && !metrics.top_processes.is_empty() {
+        let procs: Vec<Value> = metrics
+            .top_processes
+            .iter()
+            .take(telemetry_core::MAX_TOP_PROCESSES)
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "cpu_pct": round2(p.cpu_pct),
+                    "ram_mb": round2(p.ram_mb),
+                })
+            })
+            .collect();
+        metadata.insert("top_processes".to_owned(), Value::Array(procs));
+    }
+
+    PendingEvent {
+        source: "laptop".to_owned(),
+        kind: "system_sample".to_owned(),
+        start_utc_ms: now_wall_ms,
+        end_utc_ms: now_wall_ms,
+        tz_offset_secs,
+        value: Some(round2(metrics.cpu_pct)),
+        metadata,
+    }
+}
+
+fn lifecycle_event(
+    state: LifecycleState,
+    now_wall_ms: i64,
+    tz_offset_secs: i32,
+    reason: Option<&str>,
+    agent_version: Option<&str>,
+) -> PendingEvent {
+    let mut metadata = Map::new();
+    metadata.insert("state".to_owned(), json!(state.as_str()));
+    if let Some(r) = reason {
+        if let Some(secs_str) = r.strip_prefix("gap_secs:")
+            && let Ok(secs) = secs_str.parse::<i64>()
+        {
+            metadata.insert("gap_secs".to_owned(), json!(secs));
+        } else {
+            metadata.insert("reason".to_owned(), json!(r));
+        }
+    }
+    if let Some(ver) = agent_version {
+        metadata.insert("agent_version".to_owned(), json!(ver));
+    }
+
+    PendingEvent {
+        source: "laptop".to_owned(),
+        kind: "device_lifecycle".to_owned(),
+        start_utc_ms: now_wall_ms,
+        end_utc_ms: now_wall_ms,
+        tz_offset_secs,
+        value: None,
+        metadata,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_metrics(cpu_pct: f64) -> SystemSnapshot {
+        SystemSnapshot {
+            cpu_pct,
+            ram_used_mb: 8000.0,
+            ram_total_mb: 16000.0,
+            disk_read_kb_s: 12.0,
+            disk_write_kb_s: 4.0,
+            temp_c: Some(60.0),
+            top_processes: vec![TopProcess {
+                name: "code.exe".to_owned(),
+                cpu_pct: 15.0,
+                ram_mb: 450.0,
+            }],
+            agent_cpu_pct: 0.12,
+            agent_ram_mb: 18.5,
+        }
+    }
+
+    #[test]
+    fn merges_60s_chunks_with_shared_session_id_and_closes_at_suspend_time() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        // Start in code.exe at t=100_000
+        let ev0 = tracker.on_tick(TickInput {
+            now_wall_ms: 100_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(20.0),
+        });
+        assert_eq!(ev0.len(), 1); // initial system_sample only
+        assert_eq!(ev0[0].kind, "system_sample");
+        assert!(ev0[0].metadata.get("top_processes").is_none()); // normal sample skips top_processes
+
+        // 60s later (normal monotonic progression) -> flushes first merged chunk with closed_reason = "flush"
+        let ev60 = tracker.on_tick(TickInput {
+            now_wall_ms: 160_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 60_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(22.0),
+        });
+        let focus_flush = ev60.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(focus_flush.start_utc_ms, 100_000);
+        assert_eq!(focus_flush.end_utc_ms, 160_000);
+        assert_eq!(focus_flush.metadata["closed_reason"], "flush");
+        let sid = focus_flush.metadata["session_id"].as_str().unwrap().to_owned();
+
+        // Next active tick at 165_000, then laptop suspends for 1 hour (wall jumps 3_605_000ms while mono=5_000ms).
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 165_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(18.0),
+        });
+
+        let ev_resume = tracker.on_tick(TickInput {
+            now_wall_ms: 3_770_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(25.0),
+        });
+
+        // Open session must close at 165_000 (suspend time), NOT 3_770_000 (resume time),
+        // and share the same session_id!
+        let closed = ev_resume.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(closed.start_utc_ms, 160_000);
+        assert_eq!(closed.end_utc_ms, 165_000);
+        assert_eq!(closed.metadata["closed_reason"], "suspend");
+        assert_eq!(closed.metadata["session_id"], sid);
+
+        let suspend_ev = ev_resume
+            .iter()
+            .find(|e| e.kind == "device_lifecycle" && e.metadata["state"] == "suspend")
+            .unwrap();
+        assert_eq!(suspend_ev.start_utc_ms, 165_000);
+
+        let resume_ev = ev_resume
+            .iter()
+            .find(|e| e.kind == "device_lifecycle" && e.metadata["state"] == "resume")
+            .unwrap();
+        assert_eq!(resume_ev.start_utc_ms, 3_770_000);
+    }
+
+    #[test]
+    fn closes_session_on_lock_and_idle_and_includes_top_processes_on_slowdown() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("firefox.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(10.0),
+        });
+
+        // Lock screen triggers immediate close at lock time + slowdown sample includes top_processes.
+        let evs = tracker.on_tick(TickInput {
+            now_wall_ms: 15_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("firefox.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: true,
+            metrics: base_metrics(92.0),
+        });
+        let focus = evs.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(focus.end_utc_ms, 15_000);
+        assert_eq!(focus.metadata["closed_reason"], "lock");
+
+        let sys = evs.iter().find(|e| e.kind == "system_sample").unwrap();
+        assert_eq!(sys.metadata["slowdown"], true);
+        assert!(sys.metadata.get("top_processes").is_some());
+        assert_eq!(sys.metadata["agent_cpu_pct"], 0.12);
+        // Validate every generated event passes telemetry-core's strict allow-list!
+        for (i, ev) in evs.iter().enumerate() {
+            assert!(
+                ev.into_ingest_event(i as i64 + 1).validate().is_ok(),
+                "generated event failed core allow-list: {ev:?}"
+            );
+        }
+    }
+}
