@@ -156,6 +156,7 @@ pub struct ActivityTracker {
     last_system_sample_ms: Option<i64>,
     normal_samples_since_procs: u32,
     suspended_at_ms: Option<i64>,
+    suspended_ticks: u32,
     display_off: bool,
 }
 
@@ -168,6 +169,7 @@ impl ActivityTracker {
             last_system_sample_ms: None,
             normal_samples_since_procs: 0,
             suspended_at_ms: None,
+            suspended_ticks: 0,
             display_off: false,
         }
     }
@@ -254,6 +256,7 @@ impl ActivityTracker {
                 }
                 if self.suspended_at_ms.is_none() {
                     self.suspended_at_ms = Some(wall_ms);
+                    self.suspended_ticks = 0;
                     out.push(lifecycle_event(
                         LifecycleState::Suspend,
                         wall_ms,
@@ -270,6 +273,7 @@ impl ActivityTracker {
                 tz_offset_secs,
             } => {
                 // Windows may fire both APMRESUMEAUTOMATIC and APMRESUMESUSPEND; emit once per suspend.
+                self.suspended_ticks = 0;
                 if let Some(susp_ms) = self.suspended_at_ms.take() {
                     let gap_secs = wall_ms.saturating_sub(susp_ms) / 1000;
                     out.push(lifecycle_event(
@@ -324,6 +328,27 @@ impl ActivityTracker {
     /// Advances the tracker by one sampling tick and returns events to enqueue.
     pub fn on_tick(&mut self, input: TickInput) -> Vec<PendingEvent> {
         let mut out = Vec::new();
+
+        // Wait briefly if a tick wakes up right before PBT_APMRESUMEAUTOMATIC arrives so
+        // `resume` always precedes post-wake samples/sessions (with a 2-tick safety fallback).
+        if let Some(susp_ms) = self.suspended_at_ms {
+            if self.suspended_ticks < 2 {
+                self.suspended_ticks += 1;
+                self.last_wall_ms = Some(input.now_wall_ms);
+                return out;
+            }
+            self.suspended_at_ms = None;
+            self.suspended_ticks = 0;
+            let gap_secs = input.now_wall_ms.saturating_sub(susp_ms) / 1000;
+            out.push(lifecycle_event(
+                LifecycleState::Resume,
+                input.now_wall_ms,
+                input.tz_offset_secs,
+                Some(&format!("gap_secs:{gap_secs}")),
+                None,
+                None,
+            ));
+        }
 
         // 1. Secondary fallback: detect sleep/suspend via monotonic vs wall clock divergence
         //    if OS power notification was not already delivered.
@@ -884,5 +909,83 @@ mod tests {
                 "failed allow-list: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_off_never_emits_suspend_and_early_wake_tick_defers_until_resume() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(15.0),
+        });
+
+        // 1. DisplayOff (screen powers off while music keeps playing) closes app_focus as idle
+        //    and MUST NOT emit device_lifecycle suspend; system_sample continues every 15s!
+        let disp_off = tracker.on_power_event(PowerEvent::DisplayOff { wall_ms: 20_000 });
+        assert_eq!(disp_off.len(), 1);
+        assert_eq!(disp_off[0].kind, "app_focus");
+        assert_eq!(disp_off[0].metadata["closed_reason"], "idle");
+        assert!(!disp_off.iter().any(|e| e.kind == "device_lifecycle"));
+
+        let while_off = tracker.on_tick(TickInput {
+            now_wall_ms: 35_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 15_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 15_000,
+            is_locked: false,
+            metrics: base_metrics(12.0),
+        });
+        assert!(while_off.iter().any(|e| e.kind == "system_sample"));
+        assert!(!while_off.iter().any(|e| e.kind == "device_lifecycle"));
+
+        let _ = tracker.on_power_event(PowerEvent::DisplayOn);
+
+        // 2. Real suspend followed by an early tick 2s before PBT_APMRESUMEAUTOMATIC arrives:
+        //    tick is deferred so no system_sample fires BEFORE `resume`.
+        let susp = tracker.on_power_event(PowerEvent::Suspend {
+            wall_ms: 50_000,
+            tz_offset_secs: 19800,
+        });
+        assert_eq!(susp[0].metadata["state"], "suspend");
+
+        let early_wake_tick = tracker.on_tick(TickInput {
+            now_wall_ms: 150_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 100_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(80.0),
+        });
+        assert!(
+            early_wake_tick.is_empty(),
+            "tick right before resume notification must defer instead of punching a sample hole"
+        );
+
+        let resume = tracker.on_power_event(PowerEvent::Resume {
+            wall_ms: 152_000,
+            tz_offset_secs: 19800,
+        });
+        assert_eq!(resume.len(), 1);
+        assert_eq!(resume[0].metadata["state"], "resume");
+        assert_eq!(resume[0].metadata["gap_secs"], 102);
+
+        let after_resume = tracker.on_tick(TickInput {
+            now_wall_ms: 157_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(20.0),
+        });
+        assert!(after_resume.iter().any(|e| e.kind == "system_sample"));
     }
 }

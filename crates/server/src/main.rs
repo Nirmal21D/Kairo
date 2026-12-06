@@ -345,13 +345,15 @@ fn print_coverage_explanation(reports: &[coverage::ExplainedDayCoverage]) {
             rep.summary.event_count,
         );
         println!(
-            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | agent not running={}s ({}) | missing={}s ({})",
+            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | agent not running={}s ({}) | pending={}s ({}) | missing={}s ({})",
             rep.summary.observed_secs,
             dashboard::format_duration(rep.summary.observed_secs * 1000),
             rep.summary.asleep_secs,
             dashboard::format_duration(rep.summary.asleep_secs * 1000),
             rep.summary.agent_stopped_secs,
             dashboard::format_duration(rep.summary.agent_stopped_secs * 1000),
+            rep.pending_secs,
+            dashboard::format_duration(rep.pending_secs * 1000),
             rep.summary.missing_secs,
             dashboard::format_duration(rep.summary.missing_secs * 1000),
         );

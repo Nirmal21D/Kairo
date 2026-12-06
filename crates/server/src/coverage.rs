@@ -46,6 +46,7 @@ pub enum CoverageCategory {
     Observed,
     DeviceAsleepOrOff,
     AgentNotRunning,
+    Pending,
     Missing,
 }
 
@@ -55,6 +56,7 @@ impl CoverageCategory {
             Self::Observed => "observed",
             Self::DeviceAsleepOrOff => "device asleep/off",
             Self::AgentNotRunning => "agent not running",
+            Self::Pending => "pending",
             Self::Missing => "missing",
         }
     }
@@ -77,6 +79,7 @@ pub struct ExplainedDayCoverage {
     pub first_event_utc_ms: i64,
     pub window_start_utc_ms: i64,
     pub window_end_utc_ms: i64,
+    pub pending_secs: i64,
     pub segments: Vec<ExplainedSegment>,
 }
 
@@ -227,9 +230,14 @@ fn format_event_label(ev: &CoverageEventRow) -> String {
                 .as_ref()
                 .and_then(|v| v.get("reason"))
                 .and_then(Value::as_str);
-            match reason {
-                Some(r) => format!("device_lifecycle({state}:{r})"),
-                None => format!("device_lifecycle({state})"),
+            let gap_secs = meta
+                .as_ref()
+                .and_then(|v| v.get("gap_secs"))
+                .and_then(Value::as_i64);
+            match (reason, gap_secs) {
+                (Some(r), _) => format!("device_lifecycle({state}:{r})"),
+                (None, Some(g)) => format!("device_lifecycle({state}, gap_secs={g})"),
+                (None, None) => format!("device_lifecycle({state})"),
             }
         }
         "app_focus" => {
@@ -316,28 +324,32 @@ async fn explain_device_coverage(
                 }
             }
             "system_sample" => {
-                let t = ev.start_utc_ms;
-                match &last_sample {
-                    Some((prev, prev_label))
-                        if t >= *prev && (t - *prev) <= UNEXPLAINED_GAP_THRESHOLD_MS =>
-                    {
-                        observed_raw.push(LabeledInterval {
-                            start_ms: *prev,
-                            end_ms: t,
-                            start_label: prev_label.clone(),
-                            end_label: label.clone(),
-                        });
+                // While suspended/shut down before resume/boot arrives, a stray tick right at wake
+                // must not claim a backward 15s window inside the asleep/off interval.
+                if open_off.is_none() {
+                    let t = ev.start_utc_ms;
+                    match &last_sample {
+                        Some((prev, prev_label))
+                            if t >= *prev && (t - *prev) <= UNEXPLAINED_GAP_THRESHOLD_MS =>
+                        {
+                            observed_raw.push(LabeledInterval {
+                                start_ms: *prev,
+                                end_ms: t,
+                                start_label: prev_label.clone(),
+                                end_label: label.clone(),
+                            });
+                        }
+                        _ => {
+                            observed_raw.push(LabeledInterval {
+                                start_ms: t.saturating_sub(SAMPLE_INTERVAL_MS),
+                                end_ms: t,
+                                start_label: "system_sample(15s window)".to_owned(),
+                                end_label: label.clone(),
+                            });
+                        }
                     }
-                    _ => {
-                        observed_raw.push(LabeledInterval {
-                            start_ms: t.saturating_sub(SAMPLE_INTERVAL_MS),
-                            end_ms: t,
-                            start_label: "system_sample(15s window)".to_owned(),
-                            end_label: label.clone(),
-                        });
-                    }
+                    last_sample = Some((t, label));
                 }
-                last_sample = Some((t, label));
             }
             "device_lifecycle" => {
                 let state = serde_json::from_str::<Value>(&ev.metadata)
@@ -509,18 +521,39 @@ async fn explain_device_coverage(
                 .saturating_sub(observed_secs)
                 .saturating_sub(asleep_secs),
         );
-        let missing_secs = span_secs
+        let raw_missing_secs = span_secs
             .saturating_sub(observed_secs)
             .saturating_sub(asleep_secs)
             .saturating_sub(agent_stopped_secs);
 
+        let is_live_tail = window_end_utc_ms == now_utc_ms && window_end_utc_ms < day_end_ms;
         let segments = build_explained_segments(
             &obs_in_day,
             &asleep_net,
             &stopped_net,
             window_start_utc_ms,
             window_end_utc_ms,
+            is_live_tail,
         );
+
+        let has_missing_seg = segments
+            .iter()
+            .any(|s| s.category == CoverageCategory::Missing);
+        let pending_ms: i64 = segments
+            .iter()
+            .filter(|s| s.category == CoverageCategory::Pending)
+            .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
+            .sum();
+        let (pending_secs, missing_secs) = if pending_ms > 0 {
+            if !has_missing_seg {
+                (raw_missing_secs, 0)
+            } else {
+                let p = (pending_ms / 1000).min(raw_missing_secs);
+                (p, raw_missing_secs.saturating_sub(p))
+            }
+        } else {
+            (0, raw_missing_secs)
+        };
 
         result.push(ExplainedDayCoverage {
             summary: ComputedDayCoverage {
@@ -538,6 +571,7 @@ async fn explain_device_coverage(
             first_event_utc_ms,
             window_start_utc_ms,
             window_end_utc_ms,
+            pending_secs,
             segments,
         });
     }
@@ -644,6 +678,7 @@ fn build_explained_segments(
     stopped: &[LabeledInterval],
     window_start_ms: i64,
     window_end_ms: i64,
+    is_live_tail: bool,
 ) -> Vec<ExplainedSegment> {
     let mut all: Vec<ExplainedSegment> = Vec::new();
     for iv in observed {
@@ -695,12 +730,22 @@ fn build_explained_segments(
     }
 
     if window_end_ms > cursor {
+        let trailing_ms = window_end_ms - cursor;
+        let is_pending = is_live_tail && trailing_ms <= UNEXPLAINED_GAP_THRESHOLD_MS;
         partitioned.push(ExplainedSegment {
             start_utc_ms: cursor,
             end_utc_ms: window_end_ms,
-            category: CoverageCategory::Missing,
+            category: if is_pending {
+                CoverageCategory::Pending
+            } else {
+                CoverageCategory::Missing
+            },
             start_event: prev_label,
-            end_event: "window_end".to_owned(),
+            end_event: if is_pending {
+                "now (pending)".to_owned()
+            } else {
+                "window_end".to_owned()
+            },
         });
     }
 
@@ -1244,6 +1289,161 @@ mod tests {
         assert!(day_rep.segments[1].start_event.contains("suspend"));
         assert!(day_rep.segments[1].end_event.contains("resume"));
         assert_eq!(day_rep.segments[2].category, CoverageCategory::Missing);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn trailing_gap_under_45s_is_pending_and_pre_resume_sample_does_not_split_suspend() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_coverage_pending_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let dev = devices::create_device(&pool, "g15-windows", DeviceKind::Laptop)
+            .await
+            .unwrap();
+
+        let d = Date::from_calendar_date(2026, time::Month::December, 6).unwrap();
+        let (d_start, _) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+        let t_start = d_start + 17 * 3600 * 1000;
+        let t_susp = t_start + 300 * 1000; // 17:05:00
+        // Simulate stray wake system_sample arriving 2s before PBT_APMRESUMEAUTOMATIC (1081s total sleep)
+        let t_stray_wake_sample = t_susp + 1079 * 1000;
+        let t_resume = t_susp + 1081 * 1000;
+        // Simulate display off while machine keeps running: continuous 15s system_sample ticks remain observed.
+        let t_disp_sample_1 = t_resume + 15_000;
+        let t_disp_sample_2 = t_resume + 30_000;
+
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(t_start)
+            .bind(&dev.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        insert_event(
+            &pool,
+            "r1",
+            "e1",
+            &dev.id,
+            1,
+            "app_focus",
+            t_start,
+            t_susp,
+            0,
+            "{\"app\":\"Code.exe\",\"closed_reason\":\"suspend\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r2",
+            "e2",
+            &dev.id,
+            2,
+            "device_lifecycle",
+            t_susp,
+            t_susp,
+            0,
+            "{\"state\":\"suspend\",\"reason\":\"power_notify\"}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r3",
+            "e3",
+            &dev.id,
+            3,
+            "system_sample",
+            t_stray_wake_sample,
+            t_stray_wake_sample,
+            0,
+            "{}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r4",
+            "e4",
+            &dev.id,
+            4,
+            "device_lifecycle",
+            t_resume,
+            t_resume,
+            0,
+            "{\"state\":\"resume\",\"gap_secs\":1081}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r5",
+            "e5",
+            &dev.id,
+            5,
+            "system_sample",
+            t_disp_sample_1,
+            t_disp_sample_1,
+            0,
+            "{}",
+        )
+        .await;
+        insert_event(
+            &pool,
+            "r6",
+            "e6",
+            &dev.id,
+            6,
+            "system_sample",
+            t_disp_sample_2,
+            t_disp_sample_2,
+            0,
+            "{}",
+        )
+        .await;
+
+        // 1. At now = t_disp_sample_2 + 10s (under 45s threshold): trailing edge is Pending, NOT missing!
+        let eval_pending = t_disp_sample_2 + 10_000;
+        let rep_pending = explain_filtered(&pool, Some("g15-windows"), Some("2026-12-06"), eval_pending)
+            .await
+            .unwrap();
+        assert_eq!(rep_pending.len(), 1);
+        let p = &rep_pending[0];
+        assert_eq!(p.summary.asleep_secs, 1081);
+        assert_eq!(p.summary.observed_secs, 300 + 30);
+        assert_eq!(p.summary.missing_secs, 0);
+        assert_eq!(p.pending_secs, 10);
+        // Only ONE uninterrupted device asleep/off segment (no 15s hole in the middle).
+        assert_eq!(
+            p.segments
+                .iter()
+                .filter(|s| s.category == CoverageCategory::DeviceAsleepOrOff)
+                .count(),
+            1
+        );
+        assert_eq!(
+            p.segments.last().unwrap().category,
+            CoverageCategory::Pending
+        );
+
+        // 2. At now = t_disp_sample_2 + 46s (> 45s threshold): trailing edge flips from Pending to Missing!
+        let eval_missing = t_disp_sample_2 + 46_000;
+        let rep_missing = explain_filtered(&pool, Some("g15-windows"), Some("2026-12-06"), eval_missing)
+            .await
+            .unwrap();
+        let m = &rep_missing[0];
+        assert_eq!(m.pending_secs, 0);
+        assert_eq!(m.summary.missing_secs, 46);
+        assert_eq!(
+            m.segments.last().unwrap().category,
+            CoverageCategory::Missing
+        );
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);
