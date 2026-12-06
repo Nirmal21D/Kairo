@@ -236,6 +236,9 @@ fn render_doomscroll_summary(cfg: &DoomscrollConfig, sessions: &[DoomscrollSessi
                     }
                     button type="submit" { "Save" }
                 }
+                div style="margin-top:0.3rem;opacity:0.75;font-size:0.8rem;" {
+                    "Optional (off by default): " (doomscroll::OPTIONAL_FEED_PACKAGES.join(", "))
+                }
             }
         }
     }
