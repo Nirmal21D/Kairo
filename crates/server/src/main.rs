@@ -65,6 +65,10 @@ enum Command {
         /// Detach console window on Windows after startup (for Task Scheduler runs).
         #[arg(long, default_value_t = false)]
         background: bool,
+
+        /// Optional stop-file path; creating this file triggers graceful server shutdown.
+        #[arg(long, env = "TELEMETRY_SERVER_STOP_FILE")]
+        stop_file: Option<PathBuf>,
     },
     /// Manage registered devices and revocable ingest tokens.
     Device {
@@ -224,14 +228,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let log_path = std::env::var_os("TELEMETRY_SERVER_LOG")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            run_server(&cli.db_path, bind, log_path.as_deref(), false).await?;
+            let stop_file = std::env::var_os("TELEMETRY_SERVER_STOP_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            run_server(&cli.db_path, bind, log_path.as_deref(), false, stop_file.as_deref()).await?;
         }
         Some(Command::Serve {
             bind,
             log_path,
             background,
+            stop_file,
         }) => {
-            run_server(&cli.db_path, bind, log_path.as_deref(), background).await?;
+            run_server(&cli.db_path, bind, log_path.as_deref(), background, stop_file.as_deref()).await?;
         }
         Some(Command::Device { action }) => {
             let pool = db::open_pool(&cli.db_path).await?;
@@ -449,17 +457,28 @@ async fn run_server(
     addr: SocketAddr,
     log_path: Option<&Path>,
     background: bool,
+    stop_file_override: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     detach_console_if_background(background);
     init_server_logging(log_path, background)?;
+
+    let stop_file = stop_file_override.map(PathBuf::from).unwrap_or_else(|| {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("server.stop")
+    });
+    let _ = std::fs::remove_file(&stop_file);
 
     let pool = db::open_pool(db_path).await?;
     tracing::info!(path = %db_path.display(), "database ready (WAL + migrations applied)");
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let signal_tx = shutdown_tx.clone();
+    let stop_file_watch = stop_file.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        shutdown_signal(&stop_file_watch).await;
         let _ = signal_tx.send(true);
     });
 
@@ -509,11 +528,22 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(stop_file: &Path) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl+C handler");
+    };
+
+    let stop_file_wait = async {
+        loop {
+            if stop_file.exists() {
+                let _ = std::fs::remove_file(stop_file);
+                tracing::info!(path = %stop_file.display(), "stop file detected");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     };
 
     #[cfg(unix)]
@@ -529,6 +559,7 @@ async fn shutdown_signal() {
 
     tokio::select! {
         _ = ctrl_c => {},
+        _ = stop_file_wait => {},
         _ = terminate => {},
     }
 
@@ -572,5 +603,26 @@ mod tests {
             .await
             .unwrap();
         assert!(res.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_stop_file_triggers_graceful_shutdown_and_cleans_up_marker() {
+        let stop_path = std::env::temp_dir().join(format!(
+            "telemetry_server_stop_{}.stop",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trigger_path = stop_path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(&trigger_path, b"stop").unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown_signal(&stop_path))
+            .await
+            .expect("server shutdown_signal should complete promptly on stop file");
+        assert!(!stop_path.exists());
     }
 }

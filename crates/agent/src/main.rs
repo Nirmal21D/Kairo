@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long, env = "TELEMETRY_AGENT_LOG")]
     log_path: Option<PathBuf>,
 
+    /// Optional stop-file path; creating this file triggers a graceful shutdown.
+    #[arg(long, env = "TELEMETRY_AGENT_STOP_FILE")]
+    stop_file: Option<PathBuf>,
+
     /// Attach or allocate a visible console window and mirror logs to stdout/stderr.
     #[arg(long, default_value_t = false)]
     console: bool,
@@ -175,6 +179,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .log_path
         .clone()
         .unwrap_or_else(|| data_dir.join("telemetry-agent.log"));
+    let stop_file = cli.stop_file.clone().unwrap_or_else(|| {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&data_dir)
+            .join("agent.stop")
+    });
+    let _ = std::fs::remove_file(&stop_file);
 
     init_logging(&log_path, mirror_console)?;
 
@@ -368,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                 }
             }
-            _ = shutdown_signal() => {
+            _ = shutdown_signal(&stop_file) => {
                 tracing::info!("shutdown signal received; flushing open session and buffer");
                 break;
             }
@@ -386,6 +398,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let _ = q.mark_clean_exit(now_ms, up_ms).await;
             if let Err(e) = uploader::flush_once(&client, &server_url, &token, &q).await {
                 tracing::warn!(error = %e, "final shutdown upload failed; events remain safely in buffer");
+            } else {
+                tracing::info!("agent_stop flushed cleanly");
             }
             q.close().await;
         } else {
@@ -433,11 +447,22 @@ fn init_logging(
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(stop_file: &std::path::Path) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl+C handler");
+    };
+
+    let stop_file_wait = async {
+        loop {
+            if stop_file.exists() {
+                let _ = std::fs::remove_file(stop_file);
+                tracing::info!(path = %stop_file.display(), "stop file detected");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     };
 
     #[cfg(unix)]
@@ -453,6 +478,33 @@ async fn shutdown_signal() {
 
     tokio::select! {
         _ = ctrl_c => {},
+        _ = stop_file_wait => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_file_triggers_graceful_shutdown_and_cleans_up_marker() {
+        let stop_path = std::env::temp_dir().join(format!(
+            "telemetry_agent_stop_{}.stop",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trigger_path = stop_path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(&trigger_path, b"stop").unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown_signal(&stop_path))
+            .await
+            .expect("shutdown_signal should complete promptly on stop file");
+        assert!(!stop_path.exists());
     }
 }
