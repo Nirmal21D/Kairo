@@ -34,3 +34,12 @@ This file replaces the static planning PDFs as the living record of architectura
 
 ## Confirmed Future Scope (No Smartwatch / No Extra Cost)
 - **Steps & sleep (Phase 7+):** No wearable/band. Steps come from the Galaxy A33 5G phone sensor via Samsung Health / Health Connect (noting it undercounts when the phone sits on a desk). Sleep is a rough inferred estimate from overnight screen-off/no-unlock stretches, explicitly labeled as an estimate. Heart rate, sleep stages, and workout tracking are dropped.
+
+## Before Deployment Checklist
+Complete these hardening steps before treating the server/agent deployment as final (and again when migrating from G15 to the Inspiron 3542):
+- [ ] **Rotate `g15-windows` token offline:** Run `telemetry-server --db-path "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry.db" device rotate g15-windows` locally, write it directly to `agent-token` (do not paste the plaintext token into chat/terminals stored in transcripts), and restart `PersonalTelemetryHubAgent`.
+- [ ] **Reset ListenBrainz token & update Metrolist:** Generate a fresh user token on `listenbrainz.org/settings/`, update `LISTENBRAINZ_TOKEN` in `%LOCALAPPDATA%\PersonalTelemetryHub\server.env` (or `/etc/telemetry-hub/server.env` on Inspiron) and restart `telemetry-server`, and update the token in Metrolist on your phone.
+- [ ] **Verify real contact in `LISTENBRAINZ_CONTACT`:** Confirm `LISTENBRAINZ_CONTACT` holds a real reachable email address or repository URL for the `User-Agent` header.
+- [ ] **Review file permissions on all secret/config files:**
+  - Windows: verify `icacls` inheritance is disabled (`/inheritance:r`) and only your user account has read/write access on `server.env`, `agent-token`, `backup.env`, and `restic-password` under `%LOCALAPPDATA%\PersonalTelemetryHub\`.
+  - Linux (Inspiron migration): verify `chmod 600` owned by the dedicated service user on server env/token/restic password files, confirm LUKS full-disk encryption is active, and verify an external-drive `restic` restore + `telemetry-server verify`.

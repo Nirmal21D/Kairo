@@ -75,3 +75,97 @@ Once the server moves to the Inspiron (`/var/lib/telemetry-hub/telemetry.db`):
    ```bash
    /opt/telemetry-hub/telemetry-server --db-path /tmp/restore-test/.../backup-snapshot.db verify
    ```
+
+---
+
+## 3. Automated Daily Backup & Weekly Verify on Windows ([scripts/backup-windows.ps1](file:///c:/Nirmal/Personal%20Pro/scripts/backup-windows.ps1))
+
+> Do **not** register the scheduled tasks until you have chosen your `RESTIC_REPOSITORY` path (external drive or encrypted cloud-synced folder), initialized the repo, and verified the manual dry test below.
+
+### A. Store repository config and password privately (outside git)
+```powershell
+$dataDir = "$env:LOCALAPPDATA\PersonalTelemetryHub"
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+# 1. Store your restic repository password privately
+$pwSec = Read-Host "Enter restic repository password" -AsSecureString
+$pw = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pwSec)
+)
+Set-Content -Path "$dataDir\restic-password" -Value $pw -NoNewline
+Remove-Variable pwSec, pw
+icacls "$dataDir\restic-password" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
+
+# 2. Configure repository destination (external drive e.g. E:\PersonalTelemetryHub-restic
+#    or cloud-synced folder e.g. C:\Users\nirma\OneDrive\PersonalTelemetryHub-restic)
+$repoPath = Read-Host "Enter full RESTIC_REPOSITORY path"
+@"
+RESTIC_REPOSITORY=$repoPath
+RESTIC_PASSWORD_FILE=$dataDir\restic-password
+TELEMETRY_DB_PATH=$dataDir\telemetry.db
+BACKUP_STAGING_DIR=$dataDir\backups
+BACKUP_KEEP_DAILY=14
+BACKUP_KEEP_WEEKLY=8
+BACKUP_KEEP_MONTHLY=6
+"@ | Set-Content -Path "$dataDir\backup.env" -Encoding UTF8
+icacls "$dataDir\backup.env" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
+
+# 3. Initialize the encrypted restic repository once (if new)
+$env:RESTIC_REPOSITORY = $repoPath
+$env:RESTIC_PASSWORD_FILE = "$dataDir\restic-password"
+& "$env:LOCALAPPDATA\Programs\restic\restic.exe" init
+Remove-Item Env:RESTIC_REPOSITORY, Env:RESTIC_PASSWORD_FILE
+```
+
+### B. Test once manually before registering tasks
+```powershell
+cd "C:\Nirmal\Personal Pro"
+.\scripts\backup-windows.ps1
+.\scripts\backup-windows.ps1 -Verify
+```
+Logs rotate at 5 MB (keeping 3) at `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry-backup.log`.
+
+### C. Register Daily Backup + Weekly Integrity Verify Tasks (Review Before Running)
+```powershell
+$repoRoot   = "C:\Nirmal\Personal Pro"
+$scriptPath = "$repoRoot\scripts\backup-windows.ps1"
+$dataDir    = "$env:LOCALAPPDATA\PersonalTelemetryHub"
+
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+$settings  = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
+    -MultipleInstances IgnoreNew
+
+# 1. Daily backup at 23:15 (runs VACUUM INTO + restic backup + retention prune)
+$dailyAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`"" `
+    -WorkingDirectory $dataDir
+$dailyTrigger = New-ScheduledTaskTrigger -Daily -At 11:15PM
+Register-ScheduledTask `
+    -TaskName "PersonalTelemetryHubBackup" `
+    -Action $dailyAction `
+    -Trigger $dailyTrigger `
+    -Principal $principal `
+    -Settings $settings `
+    -Description "Daily WAL-safe SQLite snapshot and encrypted restic backup" `
+    -Force
+
+# 2. Weekly integrity check + test restore + telemetry-server verify (Sundays 23:30)
+$verifyAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" -Verify" `
+    -WorkingDirectory $dataDir
+$verifyTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 11:30PM
+Register-ScheduledTask `
+    -TaskName "PersonalTelemetryHubBackupVerify" `
+    -Action $verifyAction `
+    -Trigger $verifyTrigger `
+    -Principal $principal `
+    -Settings $settings `
+    -Description "Weekly restic integrity check and restored SQLite DB verification" `
+    -Force
+```

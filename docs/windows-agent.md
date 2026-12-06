@@ -203,7 +203,18 @@ Unregister-ScheduledTask -TaskName "PersonalTelemetryHubServer" -Confirm:$false
 
 ---
 
-## 7. Inspecting Logs
+## 7. Inspecting Logs & Cleaning Up Old Trial Files
+Logs automatically rotate at **5 MB** (keeping **3** archives: `.log.1`–`.log.3`):
 - Server log: `Get-Content "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry-server.log" -Wait -Tail 30`
 - Agent log:  `Get-Content "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry-agent.log" -Wait -Tail 30`
 - Local buffer DB: `%LOCALAPPDATA%\PersonalTelemetryHub\agent-buffer.db` (includes `quarantine` table).
+
+### Clean Up Old Phase 0–3 Trial Artifacts
+Once the production `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry.db` setup is running cleanly, delete leftover dev/trial SQLite files:
+```powershell
+cd "C:\Nirmal\Personal Pro"
+Remove-Item -Force -ErrorAction SilentlyContinue .\telemetry-dev.db*
+Remove-Item -Force -ErrorAction SilentlyContinue .\telemetry-agent-trial.db*
+Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-trial-buffer.db*"
+```
+*(If you created local backup test folders such as `.\backup-staging`, `.\restic-test-repo`, or `.\restore-test`, remove those too.)*
