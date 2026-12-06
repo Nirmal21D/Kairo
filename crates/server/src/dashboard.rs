@@ -9,9 +9,12 @@ use sqlx::SqlitePool;
 use telemetry_core::PROJECT_NAME;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
-use crate::queries::{
-    self, ConnectorView, CoverageQuery, CoverageView, EventQuery, GapKind, MergedEvent,
-    MusicSummary, TimelineItem,
+use crate::{
+    doomscroll::{self, DoomscrollQuery, DoomscrollSession},
+    queries::{
+        self, ConnectorView, CoverageQuery, CoverageView, EventQuery, GapKind, MergedEvent,
+        MusicSummary, TimelineItem,
+    },
 };
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
@@ -75,6 +78,10 @@ pub async fn index(
     let coverage = queries::list_coverage(&pool, &CoverageQuery { limit: Some(7), ..Default::default() })
         .await
         .map_err(internal_err)?;
+    let (doom_cfg, doom_sessions) =
+        doomscroll::detect_doomscroll_sessions(&pool, &DoomscrollQuery::default())
+            .await
+            .map_err(internal_err)?;
     let timeline_items = queries::build_timeline_items(&events);
 
     let selected_source = filter.clean_source().unwrap_or("");
@@ -103,10 +110,13 @@ pub async fn index(
                         a href="/v1/coverage" { "/v1/coverage" }
                         " · "
                         a href="/v1/connectors" { "/v1/connectors" }
+                        " · "
+                        a href="/v1/doomscroll" { "/v1/doomscroll" }
                     }
                 }
 
                 (render_music_summary(&music_summary, &connectors))
+                (render_doomscroll_summary(doom_cfg.threshold_mins, &doom_sessions))
                 (render_coverage_summary(&coverage))
 
                 form class="filters"
@@ -170,6 +180,35 @@ pub async fn events_partial(
     Ok(Html(render_timeline_list(&timeline_items, events.len()).into_string()))
 }
 
+fn render_doomscroll_summary(threshold_mins: i64, sessions: &[DoomscrollSession]) -> Markup {
+    if sessions.is_empty() {
+        return html! {};
+    }
+
+    html! {
+        section class="summary-box" {
+            div class="summary-title" {
+                "Doomscroll Sessions (>= " (threshold_mins) "m)"
+            }
+            @for s in sessions.iter().take(5) {
+                div {
+                    (format_local_time(s.start_utc_ms, s.tz_offset_secs))
+                    " · " (s.device_name) ": "
+                    (format_duration(s.active_duration_secs * 1000))
+                    @if !s.packages.is_empty() {
+                        " ("
+                        @for (i, p) in s.packages.iter().take(3).enumerate() {
+                            @if i > 0 { ", " }
+                            (p.package) " " (format_duration(p.duration_secs * 1000))
+                        }
+                        ")"
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
     if coverage.is_empty() {
         return html! {};
@@ -179,12 +218,15 @@ fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
         section class="summary-box" {
             div class="summary-title" { "Device Coverage (Derived from Events)" }
             @for row in coverage {
+                @let asleep_label = if row.device_kind == "phone" { " · standby/off " } else { " · device asleep/off " };
                 div {
                     (row.day) " · " (row.device_name) ": "
                     "observed " (format_duration(row.observed_secs * 1000))
-                    " · device asleep/off " (format_duration(row.asleep_secs * 1000))
+                    (asleep_label) (format_duration(row.asleep_secs * 1000))
                     " · paused " (format_duration(row.paused_secs * 1000))
-                    " · agent not running " (format_duration(row.agent_stopped_secs * 1000))
+                    @if row.device_kind != "phone" || row.agent_stopped_secs > 0 {
+                        " · agent not running " (format_duration(row.agent_stopped_secs * 1000))
+                    }
                     " · missing " (format_duration(row.missing_secs * 1000))
                     " (" (row.event_count) " events)"
                 }

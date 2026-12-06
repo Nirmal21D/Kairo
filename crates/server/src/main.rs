@@ -3,6 +3,7 @@ mod coverage;
 mod dashboard;
 mod db;
 mod devices;
+mod doomscroll;
 mod ingest;
 mod listenbrainz;
 mod purge;
@@ -163,6 +164,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/v1/devices", get(api::get_devices))
         .route("/v1/coverage", get(api::get_coverage))
         .route("/v1/connectors", get(api::get_connectors))
+        .route("/v1/doomscroll", get(api::get_doomscroll))
         .with_state(pool)
 }
 

@@ -18,6 +18,9 @@ pub const UNEXPLAINED_GAP_THRESHOLD_MS: i64 = SAMPLE_INTERVAL_MS * 3;
 /// `suspend`) are absorbed instead of emitted as noisy sub-2s `missing` intervals.
 pub const MIN_MISSING_GAP_MS: i64 = 2_000;
 
+/// Phone coverage threshold before a missing sync/checkpoint becomes an unexplained gap (12 hours).
+pub const PHONE_PENDING_SYNC_THRESHOLD_MS: i64 = 12 * 3600 * 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
     pub start_ms: i64,
@@ -82,6 +85,7 @@ pub struct ExplainedSegment {
 pub struct ExplainedDayCoverage {
     pub summary: ComputedDayCoverage,
     pub device_name: String,
+    pub device_kind: String,
     pub device_created_at_utc_ms: i64,
     pub first_event_utc_ms: i64,
     pub window_start_utc_ms: i64,
@@ -264,6 +268,31 @@ fn format_event_label(ev: &CoverageEventRow) -> String {
                 None => format!("app_focus({app})"),
             }
         }
+        "usage_checkpoint" => {
+            let trigger = meta
+                .as_ref()
+                .and_then(|v| v.get("trigger"))
+                .and_then(Value::as_str)
+                .unwrap_or("query");
+            format!("usage_checkpoint({trigger})")
+        }
+        "screen_state" => {
+            let state = meta
+                .as_ref()
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            format!("screen_state({state})")
+        }
+        "screen_session" => {
+            let pkg = meta
+                .as_ref()
+                .and_then(|v| v.get("package"))
+                .and_then(Value::as_str)
+                .or_else(|| meta.as_ref().and_then(|v| v.get("app")).and_then(Value::as_str))
+                .unwrap_or("app");
+            format!("screen_session({pkg})")
+        }
         other => other.to_owned(),
     }
 }
@@ -273,12 +302,12 @@ async fn explain_device_coverage(
     device_id: &str,
     now_utc_ms: i64,
 ) -> Result<Vec<ExplainedDayCoverage>, sqlx::Error> {
-    let dev_row: Option<(String, i64)> =
-        sqlx::query_as("SELECT name, created_at_utc_ms FROM devices WHERE id = ?;")
+    let dev_row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT name, kind, created_at_utc_ms FROM devices WHERE id = ?;")
             .bind(device_id)
             .fetch_optional(pool)
             .await?;
-    let Some((device_name, device_created_at_utc_ms)) = dev_row else {
+    let Some((device_name, device_kind, device_created_at_utc_ms)) = dev_row else {
         return Ok(Vec::new());
     };
 
@@ -294,6 +323,17 @@ async fn explain_device_coverage(
 
     if events.is_empty() {
         return Ok(Vec::new());
+    }
+
+    if device_kind == "phone" {
+        return Ok(explain_phone_coverage(
+            device_id,
+            &device_name,
+            &device_kind,
+            device_created_at_utc_ms,
+            &events,
+            now_utc_ms,
+        ));
     }
 
     let first_event_utc_ms = events[0].start_utc_ms;
@@ -554,6 +594,7 @@ async fn explain_device_coverage(
             window_start_utc_ms,
             window_end_utc_ms,
             is_live_tail,
+            UNEXPLAINED_GAP_THRESHOLD_MS,
         );
 
         let sum_ms = |cat: CoverageCategory| -> i64 {
@@ -614,6 +655,7 @@ async fn explain_device_coverage(
                 event_count: *day_counts.get(&day).unwrap_or(&0),
             },
             device_name: device_name.clone(),
+            device_kind: device_kind.clone(),
             device_created_at_utc_ms,
             first_event_utc_ms,
             window_start_utc_ms,
@@ -624,6 +666,411 @@ async fn explain_device_coverage(
     }
 
     Ok(result)
+}
+
+/// Phone-specific coverage calculation (`device.kind == "phone"`):
+/// - `usage_checkpoint` intervals define observed time (screen-on/queried without gaps).
+/// - `screen_state` `screen_off` -> `screen_on`/`unlocked` defines standby (`asleep_secs`), overriding checkpoint spans so overnight screen-off shows cleanly as standby rather than missing.
+/// - `device_lifecycle` `shutdown` -> `boot` and `boot` without `shutdown` treat restarts as normal standby/off, never crash gaps.
+/// - `agent_stop(paused)` -> `agent_start(resumed)` maps to `paused_secs`.
+/// - Live trailing gaps `<= 12h` (`PHONE_PENDING_SYNC_THRESHOLD_MS`) stay `pending`; longer uncovered intervals become `missing`.
+fn explain_phone_coverage(
+    device_id: &str,
+    device_name: &str,
+    device_kind: &str,
+    device_created_at_utc_ms: i64,
+    events: &[CoverageEventRow],
+    now_utc_ms: i64,
+) -> Vec<ExplainedDayCoverage> {
+    let first_event_utc_ms = events[0].start_utc_ms;
+    let eval_start_base_ms = first_event_utc_ms.max(device_created_at_utc_ms);
+
+    let mut checkpoint_raw: Vec<LabeledInterval> = Vec::new();
+    let mut session_raw: Vec<LabeledInterval> = Vec::new();
+    let mut asleep_raw: Vec<LabeledInterval> = Vec::new();
+    let mut paused_raw: Vec<LabeledInterval> = Vec::new();
+    let mut stopped_raw: Vec<LabeledInterval> = Vec::new();
+    let mut day_tz: BTreeMap<Date, i32> = BTreeMap::new();
+    let mut day_counts: BTreeMap<Date, i64> = BTreeMap::new();
+
+    let mut open_off: Option<OpenOff> = None;
+    let mut last_activity_ms: Option<i64> = None;
+
+    for ev in events {
+        let offset = UtcOffset::from_whole_seconds(ev.tz_offset_secs).unwrap_or(UtcOffset::UTC);
+        if let Some(d_start) = local_date(ev.start_utc_ms, offset) {
+            day_tz.entry(d_start).or_insert(ev.tz_offset_secs);
+            *day_counts.entry(d_start).or_insert(0) += 1;
+        }
+        if let Some(d_end) = local_date(ev.end_utc_ms, offset) {
+            day_tz.entry(d_end).or_insert(ev.tz_offset_secs);
+        }
+
+        let label = format_event_label(ev);
+
+        match ev.kind.as_str() {
+            "usage_checkpoint" => {
+                if ev.end_utc_ms > ev.start_utc_ms {
+                    checkpoint_raw.push(LabeledInterval {
+                        start_ms: ev.start_utc_ms,
+                        end_ms: ev.end_utc_ms,
+                        start_label: label.clone(),
+                        end_label: label,
+                    });
+                    add_spanned_dates(&mut day_tz, ev.start_utc_ms, ev.end_utc_ms, ev.tz_offset_secs);
+                }
+                last_activity_ms = Some(
+                    last_activity_ms.map_or(ev.end_utc_ms, |prev| prev.max(ev.end_utc_ms)),
+                );
+            }
+            "screen_session" => {
+                if ev.end_utc_ms > ev.start_utc_ms {
+                    session_raw.push(LabeledInterval {
+                        start_ms: ev.start_utc_ms,
+                        end_ms: ev.end_utc_ms,
+                        start_label: label.clone(),
+                        end_label: label,
+                    });
+                }
+                last_activity_ms = Some(
+                    last_activity_ms.map_or(ev.end_utc_ms, |prev| prev.max(ev.end_utc_ms)),
+                );
+            }
+            "screen_state" => {
+                let state = serde_json::from_str::<Value>(&ev.metadata)
+                    .ok()
+                    .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_owned));
+                match state.as_deref() {
+                    Some("screen_off") => {
+                        if open_off.is_none() {
+                            open_off = Some(OpenOff {
+                                start_ms: ev.start_utc_ms,
+                                kind: OffKind::DeviceOff,
+                                start_label: label,
+                            });
+                        }
+                    }
+                    Some("screen_on" | "unlocked") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
+                        {
+                            let target = match off.kind {
+                                OffKind::DeviceOff => &mut asleep_raw,
+                                OffKind::Paused => &mut paused_raw,
+                                OffKind::AgentStopped => &mut stopped_raw,
+                            };
+                            target.push(LabeledInterval {
+                                start_ms: off.start_ms,
+                                end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label,
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                last_activity_ms = Some(
+                    last_activity_ms.map_or(ev.start_utc_ms, |prev| prev.max(ev.start_utc_ms)),
+                );
+            }
+            "device_lifecycle" => {
+                let meta = serde_json::from_str::<Value>(&ev.metadata).ok();
+                let state = meta
+                    .as_ref()
+                    .and_then(|v| v.get("state"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let reason = meta
+                    .as_ref()
+                    .and_then(|v| v.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match state.as_deref() {
+                    Some("suspend") | Some("shutdown") => {
+                        match open_off {
+                            None => {
+                                open_off = Some(OpenOff {
+                                    start_ms: ev.start_utc_ms,
+                                    kind: OffKind::DeviceOff,
+                                    start_label: label,
+                                });
+                            }
+                            Some(ref mut off) => off.kind = OffKind::DeviceOff,
+                        }
+                    }
+                    Some("agent_stop") => {
+                        if open_off.is_none() {
+                            let kind = if reason.as_deref() == Some("paused") {
+                                OffKind::Paused
+                            } else {
+                                OffKind::AgentStopped
+                            };
+                            open_off = Some(OpenOff {
+                                start_ms: ev.start_utc_ms,
+                                kind,
+                                start_label: label,
+                            });
+                        }
+                    }
+                    Some("resume") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
+                        {
+                            asleep_raw.push(LabeledInterval {
+                                start_ms: off.start_ms,
+                                end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label,
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
+                    }
+                    Some("boot") => {
+                        // Treat boot without shutdown as normal reboot/standby rather than a crash.
+                        if let Some(off) = open_off.take() {
+                            if ev.start_utc_ms > off.start_ms {
+                                asleep_raw.push(LabeledInterval {
+                                    start_ms: off.start_ms,
+                                    end_ms: ev.start_utc_ms,
+                                    start_label: off.start_label,
+                                    end_label: label,
+                                });
+                                add_spanned_dates(
+                                    &mut day_tz,
+                                    off.start_ms,
+                                    ev.start_utc_ms,
+                                    ev.tz_offset_secs,
+                                );
+                            }
+                        } else if let Some(prev_ms) = last_activity_ms
+                            && ev.start_utc_ms > prev_ms
+                        {
+                            asleep_raw.push(LabeledInterval {
+                                start_ms: prev_ms,
+                                end_ms: ev.start_utc_ms,
+                                start_label: "reboot (no shutdown event)".to_owned(),
+                                end_label: label,
+                            });
+                            add_spanned_dates(&mut day_tz, prev_ms, ev.start_utc_ms, ev.tz_offset_secs);
+                        }
+                    }
+                    Some("agent_start") => {
+                        if let Some(off) = open_off.take()
+                            && ev.start_utc_ms > off.start_ms
+                        {
+                            let target = match off.kind {
+                                OffKind::DeviceOff => &mut asleep_raw,
+                                OffKind::Paused => &mut paused_raw,
+                                OffKind::AgentStopped => &mut stopped_raw,
+                            };
+                            target.push(LabeledInterval {
+                                start_ms: off.start_ms,
+                                end_ms: ev.start_utc_ms,
+                                start_label: off.start_label,
+                                end_label: label,
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                off.start_ms,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                last_activity_ms = Some(
+                    last_activity_ms.map_or(ev.start_utc_ms, |prev| prev.max(ev.start_utc_ms)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(off) = open_off
+        && now_utc_ms > off.start_ms
+    {
+        let fallback_tz = *day_tz.values().next_back().unwrap_or(&0);
+        let (target, end_label) = match off.kind {
+            OffKind::DeviceOff => (&mut asleep_raw, "now (standby/off)".to_owned()),
+            OffKind::Paused => (&mut paused_raw, "now (paused)".to_owned()),
+            OffKind::AgentStopped => (&mut stopped_raw, "now (agent not running)".to_owned()),
+        };
+        target.push(LabeledInterval {
+            start_ms: off.start_ms,
+            end_ms: now_utc_ms,
+            start_label: off.start_label,
+            end_label,
+        });
+        add_spanned_dates(&mut day_tz, off.start_ms, now_utc_ms, fallback_tz);
+    }
+
+    let anchor_tz = *day_tz.values().next().unwrap_or(&0);
+    let anchor_offset = UtcOffset::from_whole_seconds(anchor_tz).unwrap_or(UtcOffset::UTC);
+    if let Some(anchor_day) = local_date(eval_start_base_ms, anchor_offset) {
+        day_tz.entry(anchor_day).or_insert(anchor_tz);
+    }
+
+    let checkpoint_merged = merge_labeled_intervals(checkpoint_raw);
+    let session_merged = merge_labeled_intervals(session_raw);
+    let asleep_merged = merge_labeled_intervals(asleep_raw);
+    let paused_merged = merge_labeled_intervals(paused_raw);
+    let stopped_merged = merge_labeled_intervals(stopped_raw);
+
+    let all_days: BTreeSet<Date> = day_tz.keys().copied().collect();
+    let mut result = Vec::new();
+
+    for day in all_days {
+        let tz_secs = day_tz[&day];
+        let offset = UtcOffset::from_whole_seconds(tz_secs).unwrap_or(UtcOffset::UTC);
+        let Some((day_start_ms, day_end_ms)) = local_day_bounds_utc_ms(day, offset) else {
+            continue;
+        };
+
+        let window_start_utc_ms = day_start_ms.max(eval_start_base_ms);
+        let window_end_utc_ms = day_end_ms.min(now_utc_ms);
+        if window_end_utc_ms <= window_start_utc_ms {
+            continue;
+        }
+
+        let span_secs = (window_end_utc_ms - window_start_utc_ms) / 1000;
+        let cp_in_day =
+            clip_labeled_intervals(&checkpoint_merged, window_start_utc_ms, window_end_utc_ms);
+        let sess_in_day =
+            clip_labeled_intervals(&session_merged, window_start_utc_ms, window_end_utc_ms);
+        let asleep_in_day =
+            clip_labeled_intervals(&asleep_merged, window_start_utc_ms, window_end_utc_ms);
+        let paused_in_day =
+            clip_labeled_intervals(&paused_merged, window_start_utc_ms, window_end_utc_ms);
+        let stopped_in_day =
+            clip_labeled_intervals(&stopped_merged, window_start_utc_ms, window_end_utc_ms);
+
+        // Phone priority:
+        // 1. Active `screen_session` (foreground app) is always observed (overrides standby).
+        // 2. `paused` (`agent_stop:paused -> agent_start:resumed`).
+        // 3. `standby/off` (`screen_state:screen_off`, `shutdown->boot`, normal `boot`) beats `usage_checkpoint` so overnight screen-off counts as standby.
+        // 4. Remaining `usage_checkpoint` time (screen-on/idle successfully queried) is observed.
+        // 5. Remaining `agent_stopped`.
+        let sess_spans = to_intervals(&sess_in_day);
+        let paused_net = subtract_labeled_intervals(&paused_in_day, &sess_spans);
+        let paused_spans = to_intervals(&paused_net);
+
+        let asleep_net = subtract_labeled_intervals(
+            &subtract_labeled_intervals(&asleep_in_day, &sess_spans),
+            &paused_spans,
+        );
+        let asleep_spans = to_intervals(&asleep_net);
+
+        let cp_net = subtract_labeled_intervals(
+            &subtract_labeled_intervals(&cp_in_day, &paused_spans),
+            &asleep_spans,
+        );
+
+        let mut combined_obs = sess_in_day;
+        combined_obs.extend(cp_net);
+        let obs_in_day = merge_labeled_intervals(combined_obs);
+        let obs_spans = to_intervals(&obs_in_day);
+
+        let stopped_net = subtract_labeled_intervals(
+            &subtract_labeled_intervals(
+                &subtract_labeled_intervals(&stopped_in_day, &obs_spans),
+                &paused_spans,
+            ),
+            &asleep_spans,
+        );
+
+        let is_live_tail = window_end_utc_ms == now_utc_ms && window_end_utc_ms < day_end_ms;
+        let segments = build_explained_segments(
+            &obs_in_day,
+            &asleep_net,
+            &paused_net,
+            &stopped_net,
+            window_start_utc_ms,
+            window_end_utc_ms,
+            is_live_tail,
+            PHONE_PENDING_SYNC_THRESHOLD_MS,
+        );
+
+        let sum_ms = |cat: CoverageCategory| -> i64 {
+            segments
+                .iter()
+                .filter(|s| s.category == cat)
+                .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
+                .sum()
+        };
+
+        let observed_secs = (sum_ms(CoverageCategory::Observed) / 1000).min(span_secs);
+        let asleep_secs = (sum_ms(CoverageCategory::DeviceAsleepOrOff) / 1000)
+            .min(span_secs.saturating_sub(observed_secs));
+        let paused_secs = (sum_ms(CoverageCategory::Paused) / 1000).min(
+            span_secs
+                .saturating_sub(observed_secs)
+                .saturating_sub(asleep_secs),
+        );
+        let agent_stopped_secs = (sum_ms(CoverageCategory::AgentNotRunning) / 1000).min(
+            span_secs
+                .saturating_sub(observed_secs)
+                .saturating_sub(asleep_secs)
+                .saturating_sub(paused_secs),
+        );
+        let raw_missing_secs = span_secs
+            .saturating_sub(observed_secs)
+            .saturating_sub(asleep_secs)
+            .saturating_sub(paused_secs)
+            .saturating_sub(agent_stopped_secs);
+
+        let has_missing_seg = segments
+            .iter()
+            .any(|s| s.category == CoverageCategory::Missing);
+        let pending_ms = sum_ms(CoverageCategory::Pending);
+        let (pending_secs, missing_secs) = if pending_ms > 0 {
+            if !has_missing_seg {
+                (raw_missing_secs, 0)
+            } else {
+                let p = (pending_ms / 1000).min(raw_missing_secs);
+                (p, raw_missing_secs.saturating_sub(p))
+            }
+        } else if !has_missing_seg {
+            (0, 0)
+        } else {
+            (0, raw_missing_secs)
+        };
+
+        result.push(ExplainedDayCoverage {
+            summary: ComputedDayCoverage {
+                device_id: device_id.to_owned(),
+                day: day.to_string(),
+                tz_offset_secs: tz_secs,
+                observed_secs,
+                asleep_secs,
+                paused_secs,
+                agent_stopped_secs,
+                missing_secs,
+                event_count: *day_counts.get(&day).unwrap_or(&0),
+            },
+            device_name: device_name.to_owned(),
+            device_kind: device_kind.to_owned(),
+            device_created_at_utc_ms,
+            first_event_utc_ms,
+            window_start_utc_ms,
+            window_end_utc_ms,
+            pending_secs,
+            segments,
+        });
+    }
+
+    result
 }
 
 fn to_intervals(items: &[LabeledInterval]) -> Vec<Interval> {
@@ -720,6 +1167,7 @@ fn build_explained_segments(
     window_start_ms: i64,
     window_end_ms: i64,
     is_live_tail: bool,
+    pending_threshold_ms: i64,
 ) -> Vec<ExplainedSegment> {
     let mut all: Vec<ExplainedSegment> = Vec::new();
     for iv in observed {
@@ -789,7 +1237,7 @@ fn build_explained_segments(
 
     if window_end_ms > cursor {
         let trailing_ms = window_end_ms - cursor;
-        if is_live_tail && trailing_ms <= UNEXPLAINED_GAP_THRESHOLD_MS {
+        if is_live_tail && trailing_ms <= pending_threshold_ms {
             partitioned.push(ExplainedSegment {
                 start_utc_ms: cursor,
                 end_utc_ms: window_end_ms,
@@ -1771,6 +2219,180 @@ mod tests {
         assert_eq!(clean[0].summary.missing_secs, 0);
 
         let _ = d_end;
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn phone_coverage_uses_checkpoints_standby_and_treats_boot_without_shutdown_as_normal() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_phone_coverage_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let phone = devices::create_device(&pool, "galaxy-a33", DeviceKind::Phone)
+            .await
+            .unwrap();
+
+        let d = Date::from_calendar_date(2026, time::Month::December, 6).unwrap();
+        let (d_start, d_end) = local_day_bounds_utc_ms(d, UtcOffset::UTC).unwrap();
+        let t0 = d_start + 8 * 3600 * 1000; // 08:00
+        sqlx::query("UPDATE devices SET created_at_utc_ms = ? WHERE id = ?;")
+            .bind(t0)
+            .bind(&phone.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 08:00..10:00 (2h): screen on & queried by usage_checkpoint -> observed
+        // 10:00..16:00 (6h): screen_off -> screen_on inside checkpoint -> standby (asleep_secs)
+        // 16:00..17:00 (1h): usage_checkpoint -> observed
+        // 17:00..18:00 (1h): phone battery died / hard reboot -> `boot` at 18:00 WITHOUT `shutdown` -> standby/off (normal, NOT missing!)
+        // 18:00..19:00 (1h): paused (`agent_stop:paused` -> `agent_start:resumed`)
+        let t_off = t0 + 2 * 3600 * 1000;
+        let t_on = t_off + 6 * 3600 * 1000;
+        let t_cp_end = t_on + 3600 * 1000; // 17:00
+        let t_boot = t_cp_end + 3600 * 1000; // 18:00
+        let t_resumed = t_boot + 3600 * 1000; // 19:00
+
+        let insert_phone = |raw_id: &'static str,
+                            ev_id: &'static str,
+                            seq: i64,
+                            kind: &'static str,
+                            s: i64,
+                            e: i64,
+                            meta: &'static str| {
+            let pool = &pool;
+            let dev_id = phone.id.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO raw_events (id, device_id, epoch, seq, source, received_at_utc_ms, payload)
+                     VALUES (?, ?, 'ep-a33', ?, 'phone', ?, '{}');",
+                )
+                .bind(raw_id)
+                .bind(&dev_id)
+                .bind(seq)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, start_utc_ms, end_utc_ms, tz_offset_secs, metadata, created_at_utc_ms)
+                     VALUES (?, ?, ?, 'ep-a33', ?, 'phone', ?, ?, ?, 0, ?, ?);",
+                )
+                .bind(ev_id)
+                .bind(raw_id)
+                .bind(&dev_id)
+                .bind(seq)
+                .bind(kind)
+                .bind(s)
+                .bind(e)
+                .bind(meta)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        insert_phone(
+            "pr1",
+            "pe1",
+            1,
+            "screen_state",
+            t_off,
+            t_off,
+            "{\"state\":\"screen_off\",\"reason\":\"usage_events\"}",
+        )
+        .await;
+        insert_phone(
+            "pr2",
+            "pe2",
+            2,
+            "screen_state",
+            t_on,
+            t_on,
+            "{\"state\":\"screen_on\",\"reason\":\"usage_events\"}",
+        )
+        .await;
+        insert_phone(
+            "pr3",
+            "pe3",
+            3,
+            "usage_checkpoint",
+            t0,
+            t_cp_end,
+            "{\"events_emitted\":24,\"sessions_emitted\":8,\"trigger\":\"periodic_work\"}",
+        )
+        .await;
+        insert_phone(
+            "pr4",
+            "pe4",
+            4,
+            "device_lifecycle",
+            t_boot,
+            t_boot,
+            "{\"state\":\"boot\",\"reason\":\"boot_completed\"}",
+        )
+        .await;
+        insert_phone(
+            "pr5",
+            "pe5",
+            5,
+            "device_lifecycle",
+            t_boot,
+            t_boot,
+            "{\"state\":\"agent_stop\",\"reason\":\"paused\"}",
+        )
+        .await;
+        insert_phone(
+            "pr6",
+            "pe6",
+            6,
+            "device_lifecycle",
+            t_resumed,
+            t_resumed,
+            "{\"state\":\"agent_start\",\"reason\":\"resumed\"}",
+        )
+        .await;
+
+        // Evaluate 4h after last sync (< 12h pending threshold): trailing 4h must be Pending, missing == 0!
+        let eval_within_12h = t_resumed + 4 * 3600 * 1000;
+        let rep = explain_filtered(&pool, Some("galaxy-a33"), Some("2026-12-06"), eval_within_12h)
+            .await
+            .unwrap();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].summary.observed_secs, 3 * 3600); // 08..10 + 16..17
+        assert_eq!(rep[0].summary.asleep_secs, 7 * 3600); // 6h screen_off standby + 1h reboot without shutdown
+        assert_eq!(rep[0].summary.paused_secs, 3600); // 18..19 paused
+        assert_eq!(rep[0].pending_secs, 4 * 3600); // <= 12h trailing edge is pending
+        assert_eq!(rep[0].summary.missing_secs, 0);
+
+        // Evaluate 13h after last sync (> 12h threshold) -> trailing flips to missing (or past day end).
+        let _ = d_end;
+        let eval_over_12h = d_start + 24 * 3600 * 1000 - 1000;
+        // t_resumed (19:00) -> 24:00 is 5h (<= 12h), so shift a past-day check at d_end + 1000 -> no longer live tail => 5h missing.
+        rebuild_all_at(&pool, d_end + 1000).await.unwrap();
+        let (obs, asleep, paused, missing): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT observed_secs, asleep_secs, paused_secs, missing_secs
+             FROM coverage WHERE day = '2026-12-06';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(obs, 3 * 3600);
+        assert_eq!(asleep, 7 * 3600);
+        assert_eq!(paused, 3600);
+        assert_eq!(missing, 5 * 3600);
+        let _ = eval_over_12h;
+
         pool.close().await;
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

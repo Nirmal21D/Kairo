@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 
-use crate::{coverage::UNEXPLAINED_GAP_THRESHOLD_MS, devices};
+use crate::{
+    coverage::{PHONE_PENDING_SYNC_THRESHOLD_MS, UNEXPLAINED_GAP_THRESHOLD_MS},
+    devices,
+};
 
 pub const DEFAULT_EVENT_LIMIT: i64 = 100;
 pub const MAX_EVENT_LIMIT: i64 = 500;
@@ -137,6 +140,7 @@ pub struct CoverageQuery {
 pub struct CoverageView {
     pub device_id: String,
     pub device_name: String,
+    pub device_kind: String,
     pub day: String,
     pub tz_offset_secs: i32,
     pub observed_secs: i64,
@@ -262,7 +266,7 @@ pub async fn list_coverage(
         .clamp(1, MAX_COVERAGE_LIMIT);
 
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-        "SELECT c.device_id, d.name AS device_name, c.day, c.tz_offset_secs,
+        "SELECT c.device_id, d.name AS device_name, d.kind AS device_kind, c.day, c.tz_offset_secs,
                 c.observed_secs, c.asleep_secs, c.paused_secs, c.agent_stopped_secs, c.missing_secs,
                 c.event_count, c.updated_at_utc_ms
          FROM coverage c
@@ -398,7 +402,7 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
     let mut session_idx: HashMap<(String, String), usize> = HashMap::new();
 
     for ev in events {
-        let session_id = if ev.kind == "app_focus" {
+        let session_id = if matches!(ev.kind.as_str(), "app_focus" | "screen_session") {
             ev.metadata
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -453,7 +457,13 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
 
             if let Some(tracker) = per_device.get_mut(dev_id) {
                 let gap_ms = tracker.earliest_start_ms.saturating_sub(item.end_utc_ms);
-                if gap_ms > UNEXPLAINED_GAP_THRESHOLD_MS {
+                // Phones sync intermittently without 15s heartbeats; only gaps > 12h (or explicit standby/pause) show on phone timelines.
+                let gap_threshold = if item.event.source == "phone" {
+                    PHONE_PENDING_SYNC_THRESHOLD_MS
+                } else {
+                    UNEXPLAINED_GAP_THRESHOLD_MS
+                };
+                if gap_ms > gap_threshold {
                     let kind = classify_timeline_gap(
                         state.as_deref(),
                         reason.as_deref(),
@@ -500,8 +510,8 @@ fn classify_timeline_gap(
     newer_state: Option<&str>,
     newer_reason: Option<&str>,
 ) -> GapKind {
-    if matches!(older_state, Some("suspend" | "shutdown"))
-        || matches!(newer_state, Some("resume" | "boot"))
+    if matches!(older_state, Some("suspend" | "shutdown" | "screen_off"))
+        || matches!(newer_state, Some("resume" | "boot" | "screen_on" | "unlocked"))
     {
         GapKind::DeviceAsleepOrOff
     } else if (older_state == Some("agent_stop") && older_reason == Some("paused"))
@@ -516,7 +526,7 @@ fn classify_timeline_gap(
 }
 
 fn lifecycle_state_and_reason(ev: &EventView) -> (Option<String>, Option<String>) {
-    if ev.kind == "device_lifecycle" {
+    if matches!(ev.kind.as_str(), "device_lifecycle" | "screen_state") {
         (
             ev.metadata
                 .get("state")

@@ -31,9 +31,15 @@ pub async fn rebuild_rollups(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
                 kind,
                 CASE kind
                     WHEN 'app_focus' THEN COALESCE(json_extract(metadata, '$.app'), '')
-                    WHEN 'screen_session' THEN COALESCE(json_extract(metadata, '$.app'), '')
+                    WHEN 'screen_session' THEN COALESCE(
+                        NULLIF(json_extract(metadata, '$.package'), ''),
+                        json_extract(metadata, '$.app'),
+                        ''
+                    )
+                    WHEN 'screen_state' THEN COALESCE(json_extract(metadata, '$.state'), '')
                     WHEN 'listen' THEN COALESCE(json_extract(metadata, '$.artist_name'), '')
                     WHEN 'device_lifecycle' THEN COALESCE(json_extract(metadata, '$.state'), '')
+                    WHEN 'steps' THEN COALESCE(json_extract(metadata, '$.origin_package'), '')
                     ELSE ''
                 END AS subject,
                 COUNT(*) AS event_count,
