@@ -16,11 +16,10 @@ use std::{
 use clap::Parser;
 use reqwest::Client;
 use telemetry_core::DEFAULT_IDLE_THRESHOLD_SECS;
-use time::OffsetDateTime;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    platform::{MetricsCollector, sample_windows_activity},
+    platform::{MetricsCollector, local_now, sample_windows_activity, spawn_power_listener},
     queue::LocalQueue,
     sampler::{ActivityTracker, SamplerConfig, TickInput},
 };
@@ -234,6 +233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .build()?;
 
     let sample_dur = Duration::from_secs(cli.sample_secs.max(1));
+    let (mut power_rx, _power_guard) = spawn_power_listener();
     let mut last_mono = Instant::now();
     let mut backoff_until: Option<Instant> = None;
     let mut upload_failures: u32 = 0;
@@ -246,6 +246,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
 
         tokio::select! {
+            Some(power_ev) = power_rx.recv() => {
+                let (now_ms, _) = local_now();
+                let events = tracker.on_power_event(power_ev);
+                if !events.is_empty() {
+                    if let Some(q) = &queue {
+                        if let Err(e) = q.enqueue_batch(&events, now_ms).await {
+                            tracing::error!(error = %e, "failed to enqueue power event");
+                        }
+                        if matches!(power_ev, crate::sampler::PowerEvent::Resume { .. }) {
+                            // Try uploading right away on wake so suspend/resume reaches the hub promptly.
+                            let _ = uploader::flush_once(&client, &server_url, &token, q).await;
+                        }
+                    } else {
+                        for ev in &events {
+                            println!(
+                                "[dry-run] {}",
+                                serde_json::to_string(&ev.into_ingest_event(dry_seq))?
+                            );
+                            dry_seq += 1;
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(sample_dur) => {
                 ticks += 1;
                 let now_mono = Instant::now();
@@ -372,13 +395,6 @@ fn init_logging(
         .init();
 
     Ok(())
-}
-
-fn local_now() -> (i64, i32) {
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    let utc_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
-    let offset_secs = now.offset().whole_seconds();
-    (utc_ms, offset_secs)
 }
 
 async fn shutdown_signal() {

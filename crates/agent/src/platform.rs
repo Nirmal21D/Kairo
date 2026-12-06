@@ -1,8 +1,17 @@
 use std::path::Path;
 
 use sysinfo::{Components, Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
 
-use crate::sampler::{SystemSnapshot, TopProcess};
+use crate::sampler::{PowerEvent, SystemSnapshot, TopProcess};
+
+pub fn local_now() -> (i64, i32) {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let utc_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
+    let offset_secs = now.offset().whole_seconds();
+    (utc_ms, offset_secs)
+}
 
 /// Collects machine metrics and agent self-usage via `sysinfo` without exposing paths or cmdlines.
 pub struct MetricsCollector {
@@ -239,6 +248,215 @@ pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
 #[cfg(not(windows))]
 pub fn sample_windows_activity() -> (Option<String>, u64, bool) {
     (None, 0, false)
+}
+
+/// Spawns an invisible Win32 message loop thread listening for `WM_POWERBROADCAST`
+/// (`PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`, `GUID_CONSOLE_DISPLAY_STATE`).
+/// Returns `(rx, shutdown_handle)`.
+#[cfg(windows)]
+pub fn spawn_power_listener() -> (mpsc::UnboundedReceiver<PowerEvent>, PowerListenerGuard) {
+    use std::sync::OnceLock;
+    use windows_sys::{
+        core::GUID,
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Power::{
+                    POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+                    UnregisterPowerSettingNotification,
+                },
+            },
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, GetMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+                PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassW,
+                TranslateMessage, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WNDCLASSW,
+                WS_OVERLAPPED,
+            },
+        },
+    };
+
+    // GUID_CONSOLE_DISPLAY_STATE = {6FE69556-704A-47A0-8F24-C28D936FDA47}
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+        data1: 0x6FE6_9556,
+        data2: 0x704A,
+        data3: 0x47A0,
+        data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+    };
+
+    fn same_guid(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    static POWER_TX: OnceLock<mpsc::UnboundedSender<PowerEvent>> = OnceLock::new();
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_POWERBROADCAST => {
+                if let Some(tx) = POWER_TX.get() {
+                    let (wall_ms, tz_offset_secs) = local_now();
+                    let wp = wparam as u32;
+                    match wp {
+                        PBT_APMSUSPEND => {
+                            let _ = tx.send(PowerEvent::Suspend {
+                                wall_ms,
+                                tz_offset_secs,
+                            });
+                        }
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                            let _ = tx.send(PowerEvent::Resume {
+                                wall_ms,
+                                tz_offset_secs,
+                            });
+                        }
+                        PBT_POWERSETTINGCHANGE if lparam != 0 => {
+                            let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+                            if same_guid(&setting.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE)
+                                && setting.DataLength >= 4
+                            {
+                                let data = unsafe {
+                                    std::slice::from_raw_parts(
+                                        setting.Data.as_ptr(),
+                                        setting.DataLength as usize,
+                                    )
+                                };
+                                let state = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                                if state == 0 {
+                                    let _ = tx.send(PowerEvent::DisplayOff {
+                                        wall_ms,
+                                        tz_offset_secs,
+                                    });
+                                } else {
+                                    let _ = tx.send(PowerEvent::DisplayOn {
+                                        wall_ms,
+                                        tz_offset_secs,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                1
+            }
+            WM_CLOSE => {
+                unsafe { DestroyWindow(hwnd) };
+                0
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = POWER_TX.set(tx);
+
+    let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<isize>();
+    let join = std::thread::spawn(move || unsafe {
+        let class_name: Vec<u16> = "PersonalTelemetryPowerMsg\0".encode_utf16().collect();
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        // Invisible top-level window (null parent, no WS_VISIBLE) receives WM_POWERBROADCAST.
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            let _ = hwnd_tx.send(0);
+            return;
+        }
+
+        let power_reg = RegisterPowerSettingNotification(
+            hwnd as _,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        let _ = hwnd_tx.send(hwnd as isize);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if power_reg != 0 {
+            UnregisterPowerSettingNotification(power_reg);
+        }
+    });
+
+    let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
+    (
+        rx,
+        PowerListenerGuard {
+            hwnd_raw,
+            join: Some(join),
+        },
+    )
+}
+
+#[cfg(not(windows))]
+pub fn spawn_power_listener() -> (mpsc::UnboundedReceiver<PowerEvent>, PowerListenerGuard) {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    (rx, PowerListenerGuard {})
+}
+
+pub struct PowerListenerGuard {
+    #[cfg(windows)]
+    hwnd_raw: isize,
+    #[cfg(windows)]
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PowerListenerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+            };
+            if self.hwnd_raw != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -88,6 +88,15 @@ pub struct TickInput {
     pub metrics: SystemSnapshot,
 }
 
+/// OS power / display state transitions received from Windows `WM_POWERBROADCAST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerEvent {
+    Suspend { wall_ms: i64, tz_offset_secs: i32 },
+    Resume { wall_ms: i64, tz_offset_secs: i32 },
+    DisplayOff { wall_ms: i64, tz_offset_secs: i32 },
+    DisplayOn { wall_ms: i64, tz_offset_secs: i32 },
+}
+
 #[derive(Debug, Clone)]
 struct OpenSession {
     session_id: String,
@@ -98,13 +107,15 @@ struct OpenSession {
 
 /// Deterministic state machine for Option A sampling:
 /// merges consecutive same-app ticks up to 60s, closes sessions cleanly at
-/// suspend/lock/idle time, and emits slowdown-triggered system samples.
+/// suspend/lock/idle/display-off time, and emits slowdown-triggered system samples.
 pub struct ActivityTracker {
     cfg: SamplerConfig,
     open_session: Option<OpenSession>,
     last_wall_ms: Option<i64>,
     last_system_sample_ms: Option<i64>,
     normal_samples_since_procs: u32,
+    suspended_at_ms: Option<i64>,
+    display_off: bool,
 }
 
 impl ActivityTracker {
@@ -115,7 +126,64 @@ impl ActivityTracker {
             last_wall_ms: None,
             last_system_sample_ms: None,
             normal_samples_since_procs: 0,
+            suspended_at_ms: None,
+            display_off: false,
         }
+    }
+
+    /// Handles OS power/display notifications immediately so open sessions close
+    /// at the exact suspend or display-off boundary.
+    pub fn on_power_event(&mut self, event: PowerEvent) -> Vec<PendingEvent> {
+        let mut out = Vec::new();
+        match event {
+            PowerEvent::Suspend {
+                wall_ms,
+                tz_offset_secs,
+            } => {
+                if let Some(sess) = self.open_session.take() {
+                    out.push(build_app_focus(&sess, wall_ms, "suspend"));
+                }
+                if self.suspended_at_ms.is_none() {
+                    self.suspended_at_ms = Some(wall_ms);
+                    out.push(lifecycle_event(
+                        LifecycleState::Suspend,
+                        wall_ms,
+                        tz_offset_secs,
+                        Some("power_notify"),
+                        None,
+                    ));
+                }
+                self.last_wall_ms = Some(wall_ms);
+            }
+            PowerEvent::Resume {
+                wall_ms,
+                tz_offset_secs,
+            } => {
+                // Windows may fire both APMRESUMEAUTOMATIC and APMRESUMESUSPEND; emit once per suspend.
+                if let Some(susp_ms) = self.suspended_at_ms.take() {
+                    let gap_secs = wall_ms.saturating_sub(susp_ms) / 1000;
+                    out.push(lifecycle_event(
+                        LifecycleState::Resume,
+                        wall_ms,
+                        tz_offset_secs,
+                        Some(&format!("gap_secs:{gap_secs}")),
+                        None,
+                    ));
+                }
+                self.display_off = false;
+                self.last_wall_ms = Some(wall_ms);
+            }
+            PowerEvent::DisplayOff { wall_ms, .. } => {
+                self.display_off = true;
+                if let Some(sess) = self.open_session.take() {
+                    out.push(build_app_focus(&sess, wall_ms, "idle"));
+                }
+            }
+            PowerEvent::DisplayOn { .. } => {
+                self.display_off = false;
+            }
+        }
+        out
     }
 
     /// Emits the initial `agent_start` lifecycle event.
@@ -133,9 +201,11 @@ impl ActivityTracker {
     pub fn on_tick(&mut self, input: TickInput) -> Vec<PendingEvent> {
         let mut out = Vec::new();
 
-        // 1. Detect sleep/suspend via monotonic vs wall clock divergence.
-        //    Close any open app_focus session at `prev_wall` (suspend time), NOT resume time!
-        if let Some(prev_wall) = self.last_wall_ms {
+        // 1. Secondary fallback: detect sleep/suspend via monotonic vs wall clock divergence
+        //    if OS power notification was not already delivered.
+        if self.suspended_at_ms.is_none()
+            && let Some(prev_wall) = self.last_wall_ms
+        {
             let wall_delta = input.now_wall_ms.saturating_sub(prev_wall);
             let jump = wall_delta.saturating_sub(input.mono_elapsed_ms);
             if jump > self.cfg.sleep_jump_threshold_ms {
@@ -160,12 +230,12 @@ impl ActivityTracker {
             }
         }
 
-        // 2. Handle workstation lock or idle threshold before updating active sessions.
+        // 2. Handle workstation lock, display-off, or idle threshold before updating active sessions.
         if input.is_locked {
             if let Some(sess) = self.open_session.take() {
                 out.push(build_app_focus(&sess, input.now_wall_ms, "lock"));
             }
-        } else if input.idle_ms >= self.cfg.idle_threshold_ms {
+        } else if self.display_off || input.idle_ms >= self.cfg.idle_threshold_ms {
             if let Some(sess) = self.open_session.take() {
                 let close_at = self.last_wall_ms.unwrap_or(input.now_wall_ms).max(sess.start_utc_ms);
                 out.push(build_app_focus(&sess, close_at, "idle"));
@@ -522,5 +592,59 @@ mod tests {
                 "generated event failed core allow-list: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn power_notifications_close_session_at_suspend_and_dedup_resume_even_without_clock_jump() {
+        let mut tracker = ActivityTracker::new(SamplerConfig::default());
+
+        let _ = tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(15.0),
+        });
+
+        // OS sends PBT_APMSUSPEND at t=25_000 (while QPC/Instant might not freeze on Hibernate).
+        let susp_evs = tracker.on_power_event(PowerEvent::Suspend {
+            wall_ms: 25_000,
+            tz_offset_secs: 19800,
+        });
+        assert_eq!(susp_evs.len(), 2);
+        assert_eq!(susp_evs[0].kind, "app_focus");
+        assert_eq!(susp_evs[0].end_utc_ms, 25_000);
+        assert_eq!(susp_evs[0].metadata["closed_reason"], "suspend");
+        assert_eq!(susp_evs[1].kind, "device_lifecycle");
+        assert_eq!(susp_evs[1].metadata["state"], "suspend");
+
+        // Resume at t=125_000 (100s later), fired twice (APMRESUMEAUTOMATIC + APMRESUMESUSPEND).
+        let r1 = tracker.on_power_event(PowerEvent::Resume {
+            wall_ms: 125_000,
+            tz_offset_secs: 19800,
+        });
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].metadata["state"], "resume");
+        assert_eq!(r1[0].metadata["gap_secs"], 100);
+
+        let r2 = tracker.on_power_event(PowerEvent::Resume {
+            wall_ms: 125_100,
+            tz_offset_secs: 19800,
+        });
+        assert!(r2.is_empty());
+
+        // Subsequent tick even with mono_elapsed == wall_delta must NOT double-emit suspend/resume.
+        let post = tracker.on_tick(TickInput {
+            now_wall_ms: 130_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 120_000,
+            active_app: Some("code.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: base_metrics(20.0),
+        });
+        assert!(!post.iter().any(|e| e.kind == "device_lifecycle"));
     }
 }
