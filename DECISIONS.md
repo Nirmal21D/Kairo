@@ -20,15 +20,15 @@ This file replaces the static planning PDFs as the living record of architectura
   - `coverage` is a derived cache rebuildable from `events`.
 - **Device tokens:** Random 256-bit `pth_...` bearer tokens printed once to stdout via `clap` CLI (`device add/list/revoke`) and stored only as SHA-256 hashes.
 - **Backups:** Always snapshot live WAL SQLite via `telemetry-server backup --out <path>` (`VACUUM INTO`), encrypt/store with `restic`, and test restores with `telemetry-server verify`.
-- **Music connector (Phase 2):** ListenBrainz (`LISTENBRAINZ_USER`, optional `LISTENBRAINZ_TOKEN` via env only), configurable `LISTENBRAINZ_API_URL`, configurable default `tz_offset_secs` (`19800` IST), paginated backward catch-up with 24-hour overlap, `GET /v1/connectors` health visibility.
+- **Music connector (Phase 2):** ListenBrainz (`LISTENBRAINZ_USER` and required `LISTENBRAINZ_TOKEN` via env only; optional `LISTENBRAINZ_CONTACT` for descriptive `User-Agent`), configurable `LISTENBRAINZ_API_URL`, configurable default `tz_offset_secs` (`19800` IST), paginated backward catch-up with 24-hour overlap, `GET /v1/connectors` health visibility, and hard exponential backoff (`>= 30m`) on non-JSON/HTML challenge responses.
 
-## Confirmed Phase 3+ Operational Decisions
+## Confirmed Phase 3–4 Operational Decisions
 - **Inspiron agent:** Inspiron 3542 does **not** run the laptop agent for now (G15 only; can be added later without schema changes).
 - **Retention policy:** Keep raw high-frequency laptop samples (e.g., 5-second CPU/process readings) for **30 days**; keep hourly/daily rollups and low-volume events (app sessions, listens, lifecycle events) indefinitely. **Do not enable any deletion job until the rollup job is built and tested.**
 - **Windows laptop agent execution (Phase 3):** Run via **Windows Task Scheduler (`At log on` in the user session)** compiled with `#![windows_subsystem = "windows"]` (not a Session 0 Windows Service, so active foreground app and idle time are readable with no console window). Disable Task Scheduler's default "stop on battery" and "3-day execution limit" settings, enable "restart on failure", and write agent logs to a file. (Expected limitation: only collects while logged into Windows.)
+- **Phase 4 phone collector:** **Custom Kotlin collector** (`UsageStatsManager` screen time first, Health Connect steps later). No ActivityWatch.
 
 ## Open Decisions
-- **Phase 4 phone collector:** Custom Kotlin collector (`UsageStatsManager` + `WorkManager`, plus Health Connect steps later) vs. ActivityWatch Android importer first (decide before Phase 4).
 - **Phase 5 dashboard direction:** Keep server-rendered **Maud + htmx** (current hard constraint) vs. relaxing that constraint to build a static React frontend over the JSON API (decide before Phase 5).
 - **Phase 5 doomscroll tracker:** Which apps count as doomscrolling and the session-length threshold.
 
