@@ -34,7 +34,7 @@ This file replaces the static planning PDFs as the living record of architectura
   - **G15 Android build rule:** Leave global Oracle Java 8 untouched; use Android Studio JBR or a local Temurin JDK 17/21 zip via `JAVA_HOME` scoped to Gradle only.
 
 ## Open Decisions
-- **Phase 5 dashboard direction:** Keep server-rendered **Maud + htmx** (current hard constraint) vs. relaxing that constraint to build a static React frontend over the JSON API (decide before Phase 5).
+- **Phase 5 dashboard UI/UX (confirmed):** Keep server-rendered **Maud + htmx + inline SVGs** inside the single Rust binary (private Tailscale deployment on G15 / Inspiron / Oracle VPS, zero Node runtime or public exposure). Redesign both Web Dashboard and Android Compose UI with a **Calm Wellness / Oura-style** dark aesthetic (`#0c0f14` base), daily narrative summary, 7-day SVG sparklines, 24h cross-device swimlane timeline, category/app breakdowns, and a desktop left sidebar + mobile bottom navigation layout (`Overview` | `Timeline` | `Health` | `Settings` on web; `Today` | `Privacy` | `Settings` on Android).
 - **Phase 4/5 doomscroll tuning:** Finalize feed-app package list and threshold after initial Galaxy A33 data arrives (currently defaults to starter list + `20` minutes).
 
 ## Confirmed Future Scope (No Smartwatch / No Extra Cost)

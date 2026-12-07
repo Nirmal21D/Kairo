@@ -29,6 +29,8 @@ pub async fn open_pool(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        .pragma("temp_store", "memory")
+        .pragma("cache_size", "-8000")
         .busy_timeout(Duration::from_secs(5));
 
     let pool = SqlitePoolOptions::new()

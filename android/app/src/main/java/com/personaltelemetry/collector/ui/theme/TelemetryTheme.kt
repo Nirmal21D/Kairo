@@ -26,24 +26,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 object TelemetryColors {
-    val Bg = Color(0xFF0B0F17)
-    val Surface = Color(0xFF121824)
-    val SurfaceHigh = Color(0xFF182131)
-    val Border = Color(0xFF253147)
-    val TextPrimary = Color(0xFFE6EDF6)
-    val TextSecondary = Color(0xFF94A3B8)
-    val TextMuted = Color(0xFF64748B)
+    val Bg = Color(0xFF0B0E13)
+    val Surface = Color(0xFF121721)
+    val SurfaceHigh = Color(0xFF171E2B)
+    val Border = Color(0xFF1F2838)
+    val TextPrimary = Color(0xFFEEF1F6)
+    val TextSecondary = Color(0xFF8F9BB0)
+    val TextMuted = Color(0xFF5F6C82)
 
-    val Ok = Color(0xFF34D399)
-    val OkBg = Color(0xFF0E2921)
-    val Cyan = Color(0xFF38BDF8)
-    val CyanBg = Color(0xFF10293D)
-    val Violet = Color(0xFFA78BFA)
-    val VioletBg = Color(0xFF201A36)
-    val Warn = Color(0xFFFBBF24)
-    val WarnBg = Color(0xFF2B210E)
-    val Err = Color(0xFFF87171)
-    val ErrBg = Color(0xFF30151B)
+    // Calm Oura-inspired semantic palette matching the web hub
+    val Ok = Color(0xFF5EEAD4)        // sage-teal (Focus / Healthy)
+    val OkBg = Color(0xFF0F2625)
+    val Cyan = Color(0xFF7DD3FC)      // soft sky (Steps / Sync)
+    val CyanBg = Color(0xFF112433)
+    val Violet = Color(0xFFB794F4)    // soft lavender (Phone screen / notifications)
+    val VioletBg = Color(0xFF211B33)
+    val Indigo = Color(0xFF818CF8)    // rest / sleep
+    val Warn = Color(0xFFF6AD55)      // warm amber (Doomscroll / notice)
+    val WarnBg = Color(0xFF2A2012)
+    val Err = Color(0xFFF87171)       // coral (Alert)
+    val ErrBg = Color(0xFF2E161A)
 }
 
 private val ObsidianColorScheme = darkColorScheme(

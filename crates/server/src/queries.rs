@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
+use time::{Date, Duration, OffsetDateTime, UtcOffset, format_description};
 
 use crate::{
     coverage::{PHONE_PENDING_SYNC_THRESHOLD_MS, UNEXPLAINED_GAP_THRESHOLD_MS},
@@ -199,6 +200,75 @@ pub struct StepsSummary {
 pub struct CategoryBreakdown {
     pub category: String,
     pub duration_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppDuration {
+    pub name: String,
+    pub category: String,
+    pub duration_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayTrendPoint {
+    pub day: String,
+    pub short_label: String,
+    pub laptop_focus_secs: i64,
+    pub phone_screen_secs: i64,
+    pub sleep_secs: i64,
+    pub steps: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwimLane {
+    Rest,
+    Laptop,
+    Phone,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwimlaneBlock {
+    pub lane: SwimLane,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub category: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DayInsights {
+    pub day: String,
+    pub prev_day: String,
+    pub next_day: String,
+    pub is_today: bool,
+    pub tz_offset_secs: i32,
+    pub day_start_utc_ms: i64,
+    pub day_end_utc_ms: i64,
+    pub now_utc_ms: i64,
+    pub laptop_focus_secs: i64,
+    pub laptop_input_secs: i64,
+    pub laptop_categories: Vec<CategoryBreakdown>,
+    pub laptop_top_apps: Vec<AppDuration>,
+    pub phone_screen_secs: i64,
+    pub phone_notifications: i64,
+    pub phone_top_apps: Vec<AppDuration>,
+    pub phone_notif_apps: Vec<(String, i64)>,
+    pub steps_day: i64,
+    pub steps_origin: Option<String>,
+    pub sleep_secs: i64,
+    pub sleep_window: Option<(i64, i64, bool, String)>,
+    pub sleep_summary: crate::sleep::SleepSummaryResponse,
+    pub music_listens_day: i64,
+    pub music_recent_tracks: Vec<(String, String)>,
+    pub trends_7d: Vec<DayTrendPoint>,
+    pub swimlane: Vec<SwimlaneBlock>,
+    pub listen_marks: Vec<(i64, String)>,
+    pub cpu_sparkline: Vec<f64>,
+    pub ram_latest_mb: Option<(f64, f64)>,
+    pub temp_latest_c: Option<f64>,
+    pub agent_cpu_latest_pct: Option<f64>,
+    pub agent_ram_latest_mb: Option<f64>,
+    pub top_processes: Vec<(String, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -484,17 +554,479 @@ struct LaptopFocusRow {
     metadata: String,
 }
 
+#[derive(Debug, FromRow)]
+struct DayEventRow {
+    kind: String,
+    start_utc_ms: i64,
+    end_utc_ms: i64,
+    tz_offset_secs: i32,
+    value: Option<f64>,
+    metadata: String,
+}
+
+fn day_local_date(utc_ms: i64, offset: UtcOffset) -> Option<Date> {
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(utc_ms) * 1_000_000).ok()?;
+    Some(dt.to_offset(offset).date())
+}
+
+fn merge_swimlane_blocks(mut blocks: Vec<SwimlaneBlock>, max_gap_ms: i64) -> Vec<SwimlaneBlock> {
+    blocks.sort_by_key(|b| (b.start_utc_ms, b.end_utc_ms));
+    let mut merged: Vec<SwimlaneBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if block.end_utc_ms <= block.start_utc_ms {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.category == block.category
+            && last.label == block.label
+            && block.start_utc_ms <= last.end_utc_ms.saturating_add(max_gap_ms)
+        {
+            last.end_utc_ms = last.end_utc_ms.max(block.end_utc_ms);
+            continue;
+        }
+        merged.push(block);
+    }
+    merged
+}
+
+/// Computes day-scoped dashboard metrics, 7-day Oura-style trend series, 24h cross-device swimlane blocks,
+/// and system health sparklines for a selected `YYYY-MM-DD` local day (defaulting to today).
+pub async fn get_day_insights(
+    pool: &SqlitePool,
+    requested_day: Option<&str>,
+) -> Result<DayInsights, sqlx::Error> {
+    let now_ms = devices::now_utc_ms();
+
+    let tz_row: Option<(i32,)> =
+        sqlx::query_as("SELECT tz_offset_secs FROM events ORDER BY start_utc_ms DESC LIMIT 1;")
+            .fetch_optional(pool)
+            .await?;
+    let tz_offset_secs = tz_row.map(|(t,)| t).unwrap_or(19_800);
+    let offset = UtcOffset::from_whole_seconds(tz_offset_secs).unwrap_or(UtcOffset::UTC);
+    let today_date = day_local_date(now_ms, offset).unwrap_or(Date::MIN);
+
+    let day_fmt = format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .expect("static date format");
+    let short_fmt = format_description::parse_borrowed::<2>("[month]/[day]")
+        .expect("static short format");
+
+    let target_date = requested_day
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Date::parse(s, &day_fmt).ok())
+        .unwrap_or(today_date);
+
+    let is_today = target_date == today_date;
+    let prev_date = target_date.previous_day().unwrap_or(target_date);
+    let next_date = target_date.next_day().unwrap_or(target_date);
+
+    let midnight_local = target_date.midnight().assume_offset(offset);
+    let day_start_utc_ms = (midnight_local.unix_timestamp_nanos() / 1_000_000) as i64;
+    let day_end_utc_ms = day_start_utc_ms + 86_400_000;
+    let trend_start_utc_ms = day_start_utc_ms - 6 * 86_400_000;
+
+    let rows = sqlx::query_as::<_, DayEventRow>(
+        "SELECT kind, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata
+         FROM events
+         WHERE kind IN ('app_focus', 'screen_session', 'steps', 'notification_summary', 'listen')
+           AND start_utc_ms >= ? AND start_utc_ms < ?
+           AND end_utc_ms >= ?
+         ORDER BY start_utc_ms ASC, id ASC;",
+    )
+    .bind(trend_start_utc_ms - 86_400_000)
+    .bind(day_end_utc_ms)
+    .bind(trend_start_utc_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let mut focus_ms_by_day: HashMap<Date, i64> = HashMap::new();
+    let mut phone_ms_by_day: HashMap<Date, i64> = HashMap::new();
+    let mut steps_by_day: HashMap<Date, f64> = HashMap::new();
+
+    let mut laptop_focus_ms = 0i64;
+    let mut laptop_input_secs = 0i64;
+    let mut laptop_cat_ms: HashMap<&'static str, i64> = HashMap::new();
+    let mut laptop_app_ms: HashMap<(String, &'static str), i64> = HashMap::new();
+
+    let mut phone_screen_ms = 0i64;
+    let mut phone_app_ms: HashMap<(String, String), i64> = HashMap::new();
+    let mut phone_notifications = 0i64;
+    let mut phone_notif_map: HashMap<String, i64> = HashMap::new();
+
+    let mut steps_day_f = 0.0f64;
+    let mut steps_origin: Option<String> = None;
+
+    let mut music_listens_day = 0i64;
+    let mut music_recent_tracks: Vec<(String, String)> = Vec::new();
+    let mut listen_marks: Vec<(i64, String)> = Vec::new();
+
+    let mut laptop_blocks: Vec<SwimlaneBlock> = Vec::new();
+    let mut phone_blocks: Vec<SwimlaneBlock> = Vec::new();
+
+    for row in rows {
+        let ev_off = UtcOffset::from_whole_seconds(row.tz_offset_secs).unwrap_or(offset);
+        let ev_date = day_local_date(row.start_utc_ms, ev_off);
+        let meta = serde_json::from_str::<Value>(&row.metadata).ok();
+
+        match row.kind.as_str() {
+            "app_focus" => {
+                let dur = row.end_utc_ms.saturating_sub(row.start_utc_ms);
+                if let Some(d) = ev_date {
+                    *focus_ms_by_day.entry(d).or_insert(0) += dur;
+                }
+                let clipped_s = row.start_utc_ms.max(day_start_utc_ms);
+                let clipped_e = row.end_utc_ms.min(day_end_utc_ms);
+                if clipped_e > clipped_s {
+                    let cdur = clipped_e - clipped_s;
+                    laptop_focus_ms += cdur;
+                    let app = meta
+                        .as_ref()
+                        .and_then(|v| v.get("app").and_then(Value::as_str))
+                        .unwrap_or("app")
+                        .to_owned();
+                    let cat = classify_laptop_app(&app);
+                    *laptop_cat_ms.entry(cat).or_insert(0) += cdur;
+                    *laptop_app_ms.entry((app.clone(), cat)).or_insert(0) += cdur;
+                    if let Some(inp) = meta
+                        .as_ref()
+                        .and_then(|v| v.get("input_active_secs").and_then(Value::as_i64))
+                    {
+                        laptop_input_secs += inp;
+                    }
+                    laptop_blocks.push(SwimlaneBlock {
+                        lane: SwimLane::Laptop,
+                        start_utc_ms: clipped_s,
+                        end_utc_ms: clipped_e,
+                        category: cat.to_owned(),
+                        label: app,
+                    });
+                }
+            }
+            "screen_session" => {
+                let dur = row.end_utc_ms.saturating_sub(row.start_utc_ms);
+                if let Some(d) = ev_date {
+                    *phone_ms_by_day.entry(d).or_insert(0) += dur;
+                }
+                let clipped_s = row.start_utc_ms.max(day_start_utc_ms);
+                let clipped_e = row.end_utc_ms.min(day_end_utc_ms);
+                if clipped_e > clipped_s {
+                    let cdur = clipped_e - clipped_s;
+                    phone_screen_ms += cdur;
+                    let app = meta
+                        .as_ref()
+                        .and_then(|v| v.get("app").and_then(Value::as_str))
+                        .or_else(|| meta.as_ref().and_then(|v| v.get("package").and_then(Value::as_str)))
+                        .unwrap_or("phone app")
+                        .to_owned();
+                    let cat = meta
+                        .as_ref()
+                        .and_then(|v| v.get("category").and_then(Value::as_str))
+                        .unwrap_or("app")
+                        .to_owned();
+                    *phone_app_ms.entry((app.clone(), cat.clone())).or_insert(0) += cdur;
+                    phone_blocks.push(SwimlaneBlock {
+                        lane: SwimLane::Phone,
+                        start_utc_ms: clipped_s,
+                        end_utc_ms: clipped_e,
+                        category: cat,
+                        label: app,
+                    });
+                }
+            }
+            "steps" => {
+                let val = row.value.unwrap_or(0.0).max(0.0);
+                if let Some(d) = ev_date {
+                    *steps_by_day.entry(d).or_insert(0.0) += val;
+                    if d == target_date {
+                        steps_day_f += val;
+                        if let Some(orig) = meta
+                            .as_ref()
+                            .and_then(|v| v.get("origin_package").and_then(Value::as_str))
+                        {
+                            steps_origin = Some(orig.to_owned());
+                        }
+                    }
+                }
+            }
+            "notification_summary" => {
+                if row.start_utc_ms >= day_start_utc_ms && row.start_utc_ms < day_end_utc_ms {
+                    let cnt = row.value.unwrap_or(0.0).max(0.0) as i64;
+                    phone_notifications += cnt;
+                    let name = meta
+                        .as_ref()
+                        .and_then(|v| v.get("app").and_then(Value::as_str))
+                        .or_else(|| meta.as_ref().and_then(|v| v.get("package").and_then(Value::as_str)))
+                        .unwrap_or("Other")
+                        .to_owned();
+                    *phone_notif_map.entry(name).or_insert(0) += cnt;
+                }
+            }
+            "listen" => {
+                if row.start_utc_ms >= day_start_utc_ms && row.start_utc_ms < day_end_utc_ms {
+                    music_listens_day += 1;
+                    let track = meta
+                        .as_ref()
+                        .and_then(|v| v.get("track_name").and_then(Value::as_str))
+                        .unwrap_or("Unknown")
+                        .to_owned();
+                    let artist = meta
+                        .as_ref()
+                        .and_then(|v| v.get("artist_name").and_then(Value::as_str))
+                        .unwrap_or("Unknown")
+                        .to_owned();
+                    listen_marks.push((row.start_utc_ms, format!("{track} — {artist}")));
+                    music_recent_tracks.push((track, artist));
+                }
+            }
+            _ => {}
+        }
+    }
+    music_recent_tracks.reverse();
+    music_recent_tracks.truncate(5);
+
+    // Pull inferred sleep windows across the 10-day window so both today's night and 7-day trend populate cleanly.
+    let sleep_res = crate::sleep::compute_inferred_sleep(pool, 10).await?;
+    let mut sleep_secs_by_day: HashMap<String, i64> = HashMap::new();
+    let mut sleep_window: Option<(i64, i64, bool, String)> = None;
+    let mut rest_blocks: Vec<SwimlaneBlock> = Vec::new();
+    let target_day_str = target_date.format(&day_fmt).unwrap_or_default();
+
+    for night in &sleep_res.nights {
+        *sleep_secs_by_day
+            .entry(night.wake_day.clone())
+            .or_insert(0) += night.duration_secs;
+        if night.wake_day == target_day_str && sleep_window.is_none() {
+            sleep_window = Some((
+                night.sleep_start_utc_ms,
+                night.wake_utc_ms,
+                night.charging_during,
+                night.confidence.clone(),
+            ));
+        }
+        let s = night.sleep_start_utc_ms.max(day_start_utc_ms);
+        let e = night.wake_utc_ms.min(day_end_utc_ms);
+        if e > s {
+            rest_blocks.push(SwimlaneBlock {
+                lane: SwimLane::Rest,
+                start_utc_ms: s,
+                end_utc_ms: e,
+                category: "Sleep".to_owned(),
+                label: "Inferred sleep".to_owned(),
+            });
+        }
+    }
+
+    // Add laptop sleep/suspend blocks on Rest lane if not already covered by inferred sleep.
+    let rest_rows = sqlx::query_as::<_, DayEventRow>(
+        "SELECT kind, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata
+         FROM events
+         WHERE start_utc_ms >= ? AND start_utc_ms < ?
+           AND kind = 'device_lifecycle'
+         ORDER BY start_utc_ms ASC, id ASC;",
+    )
+    .bind(day_start_utc_ms - 86_400_000)
+    .bind(day_end_utc_ms)
+    .fetch_all(pool)
+    .await?;
+    let mut suspend_start: Option<i64> = None;
+    for r in rest_rows {
+        let state = serde_json::from_str::<Value>(&r.metadata)
+            .ok()
+            .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_owned));
+        match state.as_deref() {
+            Some("suspend" | "shutdown") => {
+                if suspend_start.is_none() {
+                    suspend_start = Some(r.start_utc_ms);
+                }
+            }
+            Some("resume" | "boot") => {
+                if let Some(ss) = suspend_start.take() {
+                    let s = ss.max(day_start_utc_ms);
+                    let e = r.start_utc_ms.min(day_end_utc_ms);
+                    if e > s {
+                        rest_blocks.push(SwimlaneBlock {
+                            lane: SwimLane::Rest,
+                            start_utc_ms: s,
+                            end_utc_ms: e,
+                            category: "Standby".to_owned(),
+                            label: "Device suspend/off".to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build sorted breakdowns and 7-day trend vector (oldest -> newest).
+    let mut laptop_categories: Vec<CategoryBreakdown> = laptop_cat_ms
+        .into_iter()
+        .filter(|(_, ms)| *ms >= 1000)
+        .map(|(category, ms)| CategoryBreakdown {
+            category: category.to_owned(),
+            duration_secs: ms / 1000,
+        })
+        .collect();
+    laptop_categories.sort_by(|a, b| b.duration_secs.cmp(&a.duration_secs));
+
+    let mut laptop_top_apps: Vec<AppDuration> = laptop_app_ms
+        .into_iter()
+        .filter(|(_, ms)| *ms >= 1000)
+        .map(|((name, cat), ms)| AppDuration {
+            name,
+            category: cat.to_owned(),
+            duration_secs: ms / 1000,
+        })
+        .collect();
+    laptop_top_apps.sort_by(|a, b| b.duration_secs.cmp(&a.duration_secs));
+    laptop_top_apps.truncate(8);
+
+    let mut phone_top_apps: Vec<AppDuration> = phone_app_ms
+        .into_iter()
+        .filter(|(_, ms)| *ms >= 1000)
+        .map(|((name, category), ms)| AppDuration {
+            name,
+            category,
+            duration_secs: ms / 1000,
+        })
+        .collect();
+    phone_top_apps.sort_by(|a, b| b.duration_secs.cmp(&a.duration_secs));
+    phone_top_apps.truncate(8);
+
+    let mut phone_notif_apps: Vec<(String, i64)> = phone_notif_map
+        .into_iter()
+        .filter(|(_, c)| *c > 0)
+        .collect();
+    phone_notif_apps.sort_by(|a, b| b.1.cmp(&a.1));
+    phone_notif_apps.truncate(5);
+
+    let mut trends_7d = Vec::with_capacity(7);
+    for back in (0..7).rev() {
+        let d = target_date - Duration::days(back);
+        let d_str = d.format(&day_fmt).unwrap_or_default();
+        let short = d.format(&short_fmt).unwrap_or_else(|_| d_str.clone());
+        trends_7d.push(DayTrendPoint {
+            day: d_str.clone(),
+            short_label: short,
+            laptop_focus_secs: focus_ms_by_day.get(&d).copied().unwrap_or(0) / 1000,
+            phone_screen_secs: phone_ms_by_day.get(&d).copied().unwrap_or(0) / 1000,
+            sleep_secs: sleep_secs_by_day.get(&d_str).copied().unwrap_or(0),
+            steps: steps_by_day.get(&d).copied().unwrap_or(0.0).round() as i64,
+        });
+    }
+
+    // Selected-day system_sample series for Health CPU sparkline & latest hardware telemetry.
+    let sys_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT start_utc_ms, metadata
+         FROM events
+         WHERE kind = 'system_sample'
+           AND start_utc_ms >= ? AND start_utc_ms < ?
+         ORDER BY start_utc_ms ASC;",
+    )
+    .bind(day_start_utc_ms)
+    .bind(day_end_utc_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let mut cpu_buckets: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    let bucket_ms = 30 * 60_000i64;
+    let mut ram_latest_mb: Option<(f64, f64)> = None;
+    let mut temp_latest_c: Option<f64> = None;
+    let mut agent_cpu_latest_pct: Option<f64> = None;
+    let mut agent_ram_latest_mb: Option<f64> = None;
+    let mut top_processes: Vec<(String, f64, f64)> = Vec::new();
+
+    for (ts, meta_str) in sys_rows {
+        if let Ok(meta) = serde_json::from_str::<Value>(&meta_str) {
+            if let Some(cpu) = meta.get("cpu_pct").and_then(Value::as_f64) {
+                let b = (ts.saturating_sub(day_start_utc_ms)) / bucket_ms;
+                cpu_buckets.entry(b).or_default().push(cpu);
+            }
+            if let (Some(u), Some(tot)) = (
+                meta.get("ram_used_mb").and_then(Value::as_f64),
+                meta.get("ram_total_mb").and_then(Value::as_f64),
+            ) {
+                ram_latest_mb = Some((u, tot));
+            }
+            if let Some(t) = meta.get("temp_c").and_then(Value::as_f64) {
+                temp_latest_c = Some(t);
+            }
+            agent_cpu_latest_pct = meta.get("agent_cpu_pct").and_then(Value::as_f64).or(agent_cpu_latest_pct);
+            agent_ram_latest_mb = meta.get("agent_ram_mb").and_then(Value::as_f64).or(agent_ram_latest_mb);
+            if let Some(arr) = meta.get("top_processes").and_then(Value::as_array) {
+                top_processes.clear();
+                for p in arr.iter().take(5) {
+                    if let Some(name) = p.get("name").and_then(Value::as_str) {
+                        let c = p.get("cpu_pct").and_then(Value::as_f64).unwrap_or(0.0);
+                        let m = p.get("ram_mb").and_then(Value::as_f64).unwrap_or(0.0);
+                        top_processes.push((name.to_owned(), c, m));
+                    }
+                }
+            }
+        }
+    }
+    let cpu_sparkline: Vec<f64> = cpu_buckets
+        .into_values()
+        .map(|vals| vals.iter().sum::<f64>() / vals.len().max(1) as f64)
+        .collect();
+
+    let mut swimlane = Vec::new();
+    swimlane.extend(merge_swimlane_blocks(rest_blocks, 60_000));
+    swimlane.extend(merge_swimlane_blocks(laptop_blocks, 30_000));
+    swimlane.extend(merge_swimlane_blocks(phone_blocks, 30_000));
+
+    let sleep_secs = *sleep_secs_by_day.get(&target_day_str).unwrap_or(&0);
+
+    Ok(DayInsights {
+        day: target_day_str,
+        prev_day: prev_date.format(&day_fmt).unwrap_or_default(),
+        next_day: next_date.format(&day_fmt).unwrap_or_default(),
+        is_today,
+        tz_offset_secs,
+        day_start_utc_ms,
+        day_end_utc_ms,
+        now_utc_ms: now_ms,
+        laptop_focus_secs: laptop_focus_ms / 1000,
+        laptop_input_secs,
+        laptop_categories,
+        laptop_top_apps,
+        phone_screen_secs: phone_screen_ms / 1000,
+        phone_notifications,
+        phone_top_apps,
+        phone_notif_apps,
+        steps_day: steps_day_f.round() as i64,
+        steps_origin,
+        sleep_secs,
+        sleep_window,
+        sleep_summary: sleep_res,
+        music_listens_day,
+        music_recent_tracks,
+        trends_7d,
+        swimlane,
+        listen_marks,
+        cpu_sparkline,
+        ram_latest_mb,
+        temp_latest_c,
+        agent_cpu_latest_pct,
+        agent_ram_latest_mb,
+        top_processes,
+    })
+}
+
 /// Aggregates today's laptop app categories + latest laptop/phone power, audio, and ping metrics.
 pub async fn get_hub_rich_overview(pool: &SqlitePool) -> Result<HubRichOverview, sqlx::Error> {
     let now_ms = devices::now_utc_ms();
+    let recent_floor_ms = now_ms.saturating_sub(2 * 86_400_000);
 
     let focus_rows = sqlx::query_as::<_, LaptopFocusRow>(
         "SELECT start_utc_ms, end_utc_ms, metadata
          FROM events
          WHERE kind = 'app_focus'
+           AND start_utc_ms >= ?
            AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
              = date((? / 1000) + tz_offset_secs, 'unixepoch');",
     )
+    .bind(recent_floor_ms)
     .bind(now_ms)
     .fetch_all(pool)
     .await?;
@@ -533,9 +1065,11 @@ pub async fn get_hub_rich_overview(pool: &SqlitePool) -> Result<HubRichOverview,
         "SELECT COALESCE(CAST(SUM(COALESCE(value, 0)) AS INTEGER), 0)
          FROM events
          WHERE kind = 'notification_summary'
+           AND start_utc_ms >= ?
            AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
              = date((? / 1000) + tz_offset_secs, 'unixepoch');",
     )
+    .bind(recent_floor_ms)
     .bind(now_ms)
     .fetch_one(pool)
     .await?;
@@ -937,5 +1471,66 @@ mod tests {
         assert_eq!(classify_laptop_app("spotify.exe"), "Media");
         assert_eq!(classify_laptop_app("(private)"), "Private");
         assert_eq!(classify_laptop_app("explorer.exe"), "Other");
+    }
+
+    #[tokio::test]
+    async fn day_insights_builds_7d_trends_top_apps_and_swimlane() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_day_insights_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = crate::db::open_pool(&path).await.unwrap();
+        let now_ms = devices::now_utc_ms();
+
+        sqlx::query(
+            "INSERT INTO raw_events (id, source, external_id, received_at_utc_ms, payload)
+             VALUES ('ri1', 'laptop', 'ext-1', ?, '{}'),
+                    ('ri2', 'phone', 'ext-2', ?, '{}'),
+                    ('ri3', 'phone', 'ext-3', ?, '{}');",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO events (id, raw_event_id, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms)
+             VALUES ('ei1', 'ri1', 'laptop', 'app_focus', 'ext-1', ?, ?, 19800, 1800.0, '{\"app\":\"Code.exe\",\"input_active_secs\":1200}', ?),
+                    ('ei2', 'ri2', 'phone', 'screen_session', 'ext-2', ?, ?, 19800, 600.0, '{\"package\":\"com.reddit.frontpage\",\"app\":\"Reddit\",\"category\":\"social\"}', ?),
+                    ('ei3', 'ri3', 'phone', 'steps', 'ext-3', ?, ?, 19800, 2400.0, '{\"origin_package\":\"com.sec.android.app.shealth\",\"granularity\":\"daily\"}', ?);",
+        )
+        .bind(now_ms - 1_800_000)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(now_ms - 600_000)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(now_ms - 600_000)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let insights = get_day_insights(&pool, None).await.unwrap();
+        assert_eq!(insights.trends_7d.len(), 7);
+        assert!(insights.laptop_focus_secs >= 1799);
+        assert!(insights.phone_screen_secs >= 599);
+        assert_eq!(insights.steps_day, 2400);
+        assert_eq!(insights.laptop_top_apps[0].name, "Code.exe");
+        assert_eq!(insights.phone_top_apps[0].name, "Reddit");
+        assert!(insights.swimlane.iter().any(|b| b.lane == SwimLane::Laptop));
+        assert!(insights.swimlane.iter().any(|b| b.lane == SwimLane::Phone));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

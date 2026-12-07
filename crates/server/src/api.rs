@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::{
+    analytics::{self, AnalyticsQuery, AnalyticsSummaryResponse},
     doomscroll::{self, DoomscrollQuery, DoomscrollResponse},
     queries::{
         self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
@@ -126,6 +127,20 @@ pub async fn get_sleep(
     Query(filter): Query<SleepQuery>,
 ) -> Result<Json<SleepSummaryResponse>, ApiError> {
     let summary = sleep::compute_inferred_sleep(&pool, filter.days.unwrap_or(7)).await?;
+    Ok(Json(summary))
+}
+
+/// `GET /v1/analytics` — returns deep focus, pickup/interruption load, late-screen, and 14d baselines.
+pub async fn get_analytics(
+    State(pool): State<SqlitePool>,
+    Query(filter): Query<AnalyticsQuery>,
+) -> Result<Json<AnalyticsSummaryResponse>, ApiError> {
+    let summary = analytics::compute_cross_signal_analytics(
+        &pool,
+        filter.day.as_deref(),
+        filter.days.unwrap_or(14),
+    )
+    .await?;
     Ok(Json(summary))
 }
 
@@ -335,6 +350,11 @@ mod tests {
         assert!(ui_with_music.contains("Music (ListenBrainz)"));
         assert!(ui_with_music.contains("Alice In Chains (1)"));
         assert!(ui_with_music.contains("Nutshell — Alice In Chains"));
+
+        let (status, analytics_body) = get_bytes(&app, "/v1/analytics?days=14").await;
+        assert_eq!(status, StatusCode::OK);
+        let an_parsed: AnalyticsSummaryResponse = serde_json::from_str(&analytics_body).unwrap();
+        assert_eq!(an_parsed.window_days, 14);
 
         cleanup(pool, path).await;
     }

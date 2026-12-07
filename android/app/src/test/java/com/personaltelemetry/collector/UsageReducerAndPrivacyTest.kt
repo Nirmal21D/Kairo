@@ -424,4 +424,36 @@ class UsageReducerAndPrivacyTest {
         migratedDb.close()
         context.deleteDatabase(dbName)
     }
+
+    @Test
+    fun offlineTodayInsightsRespectPrivacyAndComputeDoomscrollStreaks() {
+        val dayStart = 1_796_581_800_000L
+        val raw = listOf(
+            RawUsageEvent(dayStart + 10_000L, UsageEventTypes.SCREEN_INTERACTIVE, "android"),
+            // 25m continuous Instagram session -> flagged as feed stretch
+            RawUsageEvent(dayStart + 20_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.instagram.android"),
+            RawUsageEvent(dayStart + 1_520_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.whatsapp"),
+            // WhatsApp is PRIVATE -> masked as "(private)"
+            RawUsageEvent(dayStart + 1_700_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.phonepe.app"),
+            // PhonePe is OMIT -> completely excluded
+            RawUsageEvent(dayStart + 1_800_000L, UsageEventTypes.SCREEN_NON_INTERACTIVE, "android"),
+            RawUsageEvent(dayStart + 1_000_000L, UsageEventTypes.NOTIFICATION_INTERRUPTION, "com.instagram.android"),
+            RawUsageEvent(dayStart + 1_600_000L, UsageEventTypes.NOTIFICATION_INTERRUPTION, "com.whatsapp"),
+        )
+        val insights = com.personaltelemetry.collector.usage.UsageCollector.summarizeDayInsightsFromEvents(
+            dayStartMs = dayStart,
+            nowMs = dayStart + 1_900_000L,
+            rawEvents = raw,
+            privacyRuleLookup = { pkg, _ ->
+                if (pkg == "com.phonepe.app") PrivacyMode.OMIT else PrivacyDefaults.classify(pkg).mode
+            },
+            labelResolver = { pkg -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() } },
+        )
+        assertEquals(1_680_000L, insights.totalScreenMs)
+        assertEquals(2L, insights.notificationCount)
+        assertEquals(2, insights.topApps.size)
+        assertTrue(insights.topApps.any { it.appLabel == "(private)" })
+        assertFalse(insights.topApps.any { it.packageName.contains("phonepe") })
+        assertEquals(1_500_000L, insights.longestFeedStreakMs)
+    }
 }

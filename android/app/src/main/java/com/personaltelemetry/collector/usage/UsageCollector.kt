@@ -13,10 +13,27 @@ import com.personaltelemetry.collector.data.SettingsStore
 import com.personaltelemetry.collector.data.UlidGenerator
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.TimeZone
+
+data class TodayAppSummary(
+    val appLabel: String,
+    val packageName: String,
+    val durationMs: Long,
+)
+
+data class DailyPhoneInsights(
+    val totalScreenMs: Long = 0L,
+    val notificationCount: Long = 0L,
+    val topApps: List<TodayAppSummary> = emptyList(),
+    val longestFeedStreakMs: Long = 0L,
+    val longestFeedPackage: String? = null,
+)
 
 sealed interface CollectOutcome {
     data object PermissionMissing : CollectOutcome
@@ -267,6 +284,132 @@ object UsageCollector {
                 }
             }
         }
+    }
+
+    private val STARTER_FEED_PACKAGES = setOf(
+        "com.instagram.android",
+        "com.reddit.frontpage",
+        "com.twitter.android",
+        "com.facebook.katana",
+    )
+
+    suspend fun computeTodayInsights(
+        context: Context,
+        dao: QueueDao,
+        nowMs: Long = System.currentTimeMillis(),
+    ): DailyPhoneInsights {
+        if (!UsagePermissionHelper.hasUsageAccess(context)) {
+            return DailyPhoneInsights()
+        }
+        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+            ?: return DailyPhoneInsights()
+
+        val zone = ZoneId.systemDefault()
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val todayStartMs = today.atStartOfDay(zone).toInstant().toEpochMilli()
+        if (nowMs <= todayStartMs) return DailyPhoneInsights()
+
+        val ruleMap = dao.getAllPrivacyRules().associateBy { it.packageName }
+        val raw = queryRawEvents(usm, todayStartMs, nowMs)
+        return summarizeDayInsightsFromEvents(
+            dayStartMs = todayStartMs,
+            nowMs = nowMs,
+            rawEvents = raw,
+            privacyRuleLookup = { pkg, label ->
+                ruleMap[pkg]?.let { PrivacyMode.fromStorage(it.mode) }
+                    ?: PrivacyDefaults.classify(pkg, label).mode
+            },
+            labelResolver = { pkg ->
+                ruleMap[pkg]?.appLabel ?: InstalledAppsScanner.resolveAppLabel(context, pkg)
+            },
+        )
+    }
+
+    fun summarizeDayInsightsFromEvents(
+        dayStartMs: Long,
+        nowMs: Long,
+        rawEvents: List<RawUsageEvent>,
+        privacyRuleLookup: (packageName: String, appLabel: String) -> PrivacyMode,
+        labelResolver: (packageName: String) -> String,
+    ): DailyPhoneInsights {
+        if (nowMs <= dayStartMs || rawEvents.isEmpty()) return DailyPhoneInsights()
+        val reduced = UsageEventReducer.reduce(
+            windowStartMs = dayStartMs,
+            windowEndMs = nowMs,
+            rawEvents = rawEvents,
+            initialState = ReducerCarryState(),
+            privacyRuleLookup = privacyRuleLookup,
+            labelResolver = labelResolver,
+            tzOffsetProvider = { utcMs -> TimeZone.getDefault().getOffset(utcMs) / 1000 },
+            sessionIdFactory = { "local_$it" },
+            trigger = "local_summary",
+        )
+
+        var totalScreenMs = 0L
+        var notifCount = 0L
+        val byApp = LinkedHashMap<String, TodayAppSummary>()
+        val feedSessions = mutableListOf<Triple<Long, Long, String>>()
+
+        for (d in reduced.drafts) {
+            when (d.kind) {
+                "screen_session" -> {
+                    val dur = (d.endUtcMs - d.startUtcMs).coerceAtLeast(0L)
+                    if (dur <= 0L) continue
+                    totalScreenMs += dur
+                    val obj = Json.parseToJsonElement(d.metadataJson).jsonObject
+                    val pkg = obj["package"]?.jsonPrimitive?.content ?: "(private)"
+                    val app = obj["app"]?.jsonPrimitive?.content ?: pkg
+                    val prev = byApp[pkg]
+                    byApp[pkg] = TodayAppSummary(
+                        appLabel = app,
+                        packageName = pkg,
+                        durationMs = (prev?.durationMs ?: 0L) + dur,
+                    )
+                    if (pkg in STARTER_FEED_PACKAGES) {
+                        feedSessions += Triple(d.startUtcMs, d.endUtcMs, app)
+                    }
+                }
+                "notification_summary" -> {
+                    notifCount += (d.value ?: 0.0).toLong().coerceAtLeast(0L)
+                }
+            }
+        }
+
+        // Compute longest continuous feed stretch bridging <= 60s app-bounce gaps.
+        feedSessions.sortBy { it.first }
+        var curStart = -1L
+        var curEnd = -1L
+        var curActive = 0L
+        var curPkg: String? = null
+        var maxStreakMs = 0L
+        var maxPkg: String? = null
+        for ((s, e, appName) in feedSessions) {
+            if (curStart < 0L || s - curEnd > 60_000L) {
+                curStart = s
+                curEnd = e
+                curActive = (e - s)
+                curPkg = appName
+            } else {
+                curEnd = maxOf(curEnd, e)
+                curActive += (e - s)
+            }
+            if (curActive > maxStreakMs) {
+                maxStreakMs = curActive
+                maxPkg = curPkg
+            }
+        }
+
+        val topApps = byApp.values
+            .sortedByDescending { it.durationMs }
+            .take(5)
+
+        return DailyPhoneInsights(
+            totalScreenMs = totalScreenMs,
+            notificationCount = notifCount,
+            topApps = topApps,
+            longestFeedStreakMs = maxStreakMs,
+            longestFeedPackage = maxPkg,
+        )
     }
 
     private fun queryRawEvents(

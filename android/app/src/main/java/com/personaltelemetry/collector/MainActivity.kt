@@ -58,6 +58,7 @@ import com.personaltelemetry.collector.ui.theme.StatusPill
 import com.personaltelemetry.collector.ui.theme.TelemetryColors
 import com.personaltelemetry.collector.ui.theme.TelemetryTheme
 import com.personaltelemetry.collector.usage.CollectOutcome
+import com.personaltelemetry.collector.usage.DailyPhoneInsights
 import com.personaltelemetry.collector.usage.UsageCollector
 import com.personaltelemetry.collector.usage.UsagePermissionHelper
 import kotlinx.coroutines.Dispatchers
@@ -117,12 +118,16 @@ private fun CollectorScreen(
         )
     }
     var uiBanner by remember { mutableStateOf("") }
+    var dailyInsights by remember { mutableStateOf(DailyPhoneInsights()) }
 
     fun refreshSystemChecks() {
         usageAccessGranted = UsagePermissionHelper.hasUsageAccess(context)
         bgHealth = OneUiHealthChecker.inspect(context)
         scope.launch {
             hcStatus = withContext(Dispatchers.IO) { StepsCollector.inspectStatus(context) }
+            dailyInsights = withContext(Dispatchers.IO) {
+                UsageCollector.computeTodayInsights(context, app.queueDao)
+            }
         }
     }
 
@@ -224,8 +229,13 @@ private fun CollectorScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        val headerTitle = when (selectedTab) {
+                            1 -> "Privacy"
+                            2 -> "Settings"
+                            else -> "Today"
+                        }
                         Text(
-                            "Personal Telemetry",
+                            headerTitle,
                             fontWeight = FontWeight.Bold,
                         )
                         StatusPill(
@@ -246,7 +256,7 @@ private fun CollectorScreen(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Rounded.Dashboard, contentDescription = null) },
-                    label = { Text("Home") },
+                    label = { Text("Today") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -278,26 +288,17 @@ private fun CollectorScreen(
                 app = app,
                 padding = padding,
                 diagnostics = diagnostics,
-                stateEpoch = state?.epoch ?: "…",
-                nextSeq = state?.nextSeq ?: 1L,
+                dailyInsights = dailyInsights,
                 isPaused = state?.isPaused ?: false,
                 pendingCount = pendingCount,
-                quarantinedCount = quarantinedCount,
-                recentQuarantined = recentQuarantined,
                 usageAccessGranted = usageAccessGranted,
                 bgHealth = bgHealth,
                 hcStatus = hcStatus,
-                collectWorkState = formatWorkState(collectWorkInfos),
-                syncWorkState = formatWorkState(syncWorkInfos),
                 privateAppsCount = privacyRules.count { it.mode != PrivacyMode.VISIBLE.storageKey },
                 totalAppsCount = privacyRules.size,
                 uiBanner = uiBanner,
                 onBanner = { uiBanner = it },
-                onRefreshSystemChecks = { refreshSystemChecks() },
-                onRequestHealthPermissions = {
-                    val perms = StepsCollector.permissionsToRequest(hcStatus)
-                    healthConnectPermLauncher.launch(perms)
-                },
+                onRefreshAll = { refreshSystemChecks() },
                 onOpenPrivacyTab = { selectedTab = 1 },
                 onOpenSettingsTab = { selectedTab = 2 },
             )
@@ -318,7 +319,25 @@ private fun CollectorScreen(
             else -> SettingsScreen(
                 app = app,
                 padding = padding,
+                diagnostics = diagnostics,
+                stateEpoch = state?.epoch ?: "…",
+                nextSeq = state?.nextSeq ?: 1L,
+                isPaused = state?.isPaused ?: false,
+                pendingCount = pendingCount,
+                quarantinedCount = quarantinedCount,
+                recentQuarantined = recentQuarantined,
+                usageAccessGranted = usageAccessGranted,
+                bgHealth = bgHealth,
+                hcStatus = hcStatus,
+                collectWorkState = formatWorkState(collectWorkInfos),
+                syncWorkState = formatWorkState(syncWorkInfos),
+                privateAppsCount = privacyRules.count { it.mode != PrivacyMode.VISIBLE.storageKey },
                 onConfigSaved = { refreshSystemChecks() },
+                onRequestHealthPermissions = {
+                    val perms = StepsCollector.permissionsToRequest(hcStatus)
+                    healthConnectPermLauncher.launch(perms)
+                },
+                onBanner = { uiBanner = it },
             )
         }
     }

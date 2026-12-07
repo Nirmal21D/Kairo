@@ -12,13 +12,15 @@ use telemetry_core::PROJECT_NAME;
 use time::{OffsetDateTime, UtcOffset, format_description};
 
 use crate::{
-    devices,
+    analytics::{self, AnalyticsSummaryResponse},
+    charts, devices,
     doomscroll::{self, DoomscrollConfig, DoomscrollQuery, DoomscrollSession},
     queries::{
-        self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, GapKind,
-        HubRichOverview, MergedEvent, MusicSummary, StepsSummary, TimelineItem,
+        self, AppDuration, ConnectorView, CoverageQuery, CoverageView, DayInsights, DeviceView,
+        EventQuery, GapKind, HubRichOverview, MergedEvent, MusicSummary, StepsSummary,
+        TimelineItem,
     },
-    sleep::{self, SleepSummaryResponse},
+    sleep::SleepSummaryResponse,
 };
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
@@ -27,186 +29,349 @@ const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
 const BASE_CSS: &str = r#"
 :root {
   color-scheme: dark;
-  --bg: #0b0f17;
-  --surface: #121824;
-  --surface-2: #182131;
-  --border: #253147;
-  --text: #e6edf6;
-  --text-dim: #94a3b8;
-  --text-muted: #64748b;
-  --ok: #34d399;
-  --ok-bg: rgba(52, 211, 153, 0.14);
-  --cyan: #38bdf8;
-  --cyan-bg: rgba(56, 189, 248, 0.14);
-  --violet: #a78bfa;
-  --violet-bg: rgba(167, 139, 250, 0.14);
-  --warn: #fbbf24;
-  --warn-bg: rgba(251, 191, 36, 0.14);
-  --err: #f87171;
-  --err-bg: rgba(248, 113, 113, 0.14);
-  --radius: 14px;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+  --bg: #0b0e13;
+  --sidebar-bg: #0e1219;
+  --surface: #121721;
+  --surface-2: #171e2b;
+  --border: #1f2838;
+  --border-soft: rgba(255, 255, 255, 0.05);
+  --text: #eef1f6;
+  --text-dim: #8f9bb0;
+  --text-muted: #5f6c82;
+  --teal: #5eead4;
+  --teal-bg: rgba(94, 234, 212, 0.11);
+  --indigo: #818cf8;
+  --indigo-bg: rgba(129, 140, 248, 0.13);
+  --sky: #7dd3fc;
+  --sky-bg: rgba(125, 211, 252, 0.12);
+  --lavender: #b794f4;
+  --lavender-bg: rgba(183, 148, 244, 0.12);
+  --amber: #f6ad55;
+  --amber-bg: rgba(246, 173, 85, 0.12);
+  --coral: #f87171;
+  --coral-bg: rgba(248, 113, 113, 0.13);
+  --radius: 18px;
 }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: radial-gradient(1200px 500px at 20% -10%, rgba(56, 189, 248, 0.08), transparent 60%),
-              radial-gradient(900px 450px at 85% 0%, rgba(167, 139, 250, 0.07), transparent 55%),
+html, body {
+  margin: 0; padding: 0;
+  background: radial-gradient(1200px 600px at 70% -10%, rgba(94, 234, 212, 0.04), transparent 60%),
+              radial-gradient(900px 500px at 10% 10%, rgba(129, 140, 248, 0.04), transparent 60%),
               var(--bg);
   color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
-a { color: var(--cyan); text-decoration: none; }
+a { color: var(--sky); text-decoration: none; }
 a:hover { text-decoration: underline; }
-.shell { max-width: 1120px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+
+.app-layout {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  min-height: 100vh;
+}
+.sidebar {
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+  padding: 1.4rem 1rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+.brand {
+  display: flex; align-items: center; gap: 0.7rem;
+  padding: 0 0.4rem 1.2rem;
+}
+.brand-ring {
+  width: 28px; height: 28px; border-radius: 999px;
+  border: 2.5px solid var(--teal);
+  box-shadow: 0 0 14px rgba(94, 234, 212, 0.28);
+  flex-shrink: 0;
+}
+.brand h1 { font-size: 0.98rem; margin: 0; letter-spacing: -0.015em; font-weight: 650; }
+.brand-sub { font-size: 0.74rem; color: var(--text-muted); margin-top: 1px; }
+
+.nav-group { display: flex; flex-direction: column; gap: 0.28rem; }
+.nav-link {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0.58rem 0.75rem; border-radius: 12px;
+  color: var(--text-dim); font-size: 0.89rem; font-weight: 500;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.nav-link:hover { background: var(--surface); color: var(--text); text-decoration: none; }
+.nav-link.active {
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); font-weight: 600;
+}
+.nav-badge {
+  font-size: 0.72rem; color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+
+.sidebar-foot {
+  display: flex; flex-direction: column; gap: 0.85rem;
+  padding-top: 1rem; border-top: 1px solid var(--border);
+}
+.side-devices { display: flex; flex-direction: column; gap: 0.45rem; }
+.side-dev {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 0.78rem; color: var(--text-dim);
+  padding: 0.35rem 0.5rem; border-radius: 10px; background: var(--surface);
+}
+.dot { width: 7px; height: 7px; border-radius: 999px; background: var(--teal); display: inline-block; margin-right: 0.45rem; }
+.dot-warn { background: var(--amber); }
+.api-mini { display: flex; flex-wrap: wrap; gap: 0.32rem; }
+.api-pill {
+  padding: 0.2rem 0.46rem; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border);
+  font-size: 0.7rem; color: var(--text-muted);
+}
+.api-pill:hover { color: var(--text); border-color: var(--sky); text-decoration: none; }
+
+.main-area {
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 1.4rem 1.6rem 4.5rem;
+}
+
 .topbar {
   display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-  gap: 1rem; padding-bottom: 1.15rem; margin-bottom: 1.25rem;
-  border-bottom: 1px solid var(--border);
+  gap: 0.85rem; margin-bottom: 1.1rem;
 }
-.brand { display: flex; align-items: center; gap: 0.75rem; }
-.brand-dot {
-  width: 11px; height: 11px; border-radius: 999px;
-  background: var(--ok); box-shadow: 0 0 0 4px var(--ok-bg);
+.page-title { font-size: 1.32rem; font-weight: 650; letter-spacing: -0.02em; margin: 0; }
+.day-switcher {
+  display: inline-flex; align-items: center; gap: 0.4rem;
+  background: var(--surface); border: 1px solid var(--border);
+  padding: 0.3rem 0.45rem; border-radius: 999px;
 }
-h1 { margin: 0; font-size: 1.35rem; font-weight: 700; letter-spacing: -0.02em; }
-.subtitle { margin: 0.15rem 0 0; color: var(--text-dim); font-size: 0.86rem; }
-.api-nav { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-.api-pill {
-  padding: 0.28rem 0.65rem; border-radius: 999px; font-size: 0.76rem;
-  background: var(--surface); border: 1px solid var(--border); color: var(--text-dim);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+.day-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0.25rem 0.65rem; border-radius: 999px; font-size: 0.82rem;
+  color: var(--text-dim); background: transparent;
 }
-.api-pill:hover { color: var(--text); border-color: var(--cyan); text-decoration: none; }
+.day-btn:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+.day-date-form { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0; }
+input[type="date"] {
+  background: transparent; border: none; color: var(--text);
+  font-size: 0.84rem; font-weight: 600; font-family: inherit;
+  font-variant-numeric: tabular-nums; padding: 0.15rem 0.25rem; cursor: pointer;
+}
+input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(0.8); cursor: pointer; }
+
+.narrative-card {
+  background: linear-gradient(135deg, rgba(94, 234, 212, 0.06), rgba(129, 140, 248, 0.06)), var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.15rem 1.3rem;
+  margin-bottom: 1.1rem;
+}
+.narrative-eyebrow {
+  font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--teal); font-weight: 650; margin-bottom: 0.3rem;
+}
+.narrative-text {
+  font-size: 1.05rem; color: var(--text); margin: 0; font-weight: 450; line-height: 1.55;
+}
 
 .kpi-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.85rem; margin-bottom: 1rem;
-}
-.two-col {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 0.85rem; margin-bottom: 1rem;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem; margin-bottom: 1.05rem;
 }
 .card {
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 1rem 1.1rem;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 1.05rem 1.15rem;
 }
-.kpi-card { display: flex; flex-direction: column; gap: 0.35rem; }
-.kpi-label {
+.kpi-card {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 0.45rem;
+}
+.kpi-top {
   display: flex; justify-content: space-between; align-items: center;
-  color: var(--text-dim); font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+  font-size: 0.78rem; color: var(--text-dim); font-weight: 600; letter-spacing: 0.02em;
 }
-.kpi-value {
-  font-size: 1.75rem; font-weight: 700; letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums;
+.kpi-mid {
+  display: flex; justify-content: space-between; align-items: flex-end; gap: 0.5rem;
 }
-.kpi-sub { font-size: 0.82rem; color: var(--text-dim); }
-.section-head {
-  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-  gap: 0.5rem; margin-bottom: 0.75rem;
-}
-.section-title { font-weight: 650; font-size: 0.96rem; }
+.kpi-value { font-size: 1.6rem; font-weight: 680; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.kpi-sub { font-size: 0.79rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.spark-svg { width: 112px; height: 32px; flex-shrink: 0; }
+.line-svg { width: 100%; height: 72px; display: block; }
 
 .pill {
-  display: inline-flex; align-items: center; gap: 0.25rem;
-  padding: 0.14rem 0.52rem; border-radius: 999px; font-size: 0.73rem; font-weight: 600;
-  border: 1px solid var(--border); background: var(--surface-2); color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
+  display: inline-flex; align-items: center; gap: 0.3rem;
+  padding: 0.16rem 0.55rem; border-radius: 999px;
+  font-size: 0.72rem; font-weight: 600;
+  background: var(--surface-2); color: var(--text-dim);
+  border: 1px solid var(--border);
 }
-.pill-ok { background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
-.pill-cyan { background: var(--cyan-bg); color: var(--cyan); border-color: rgba(56, 189, 248, 0.35); }
-.pill-violet { background: var(--violet-bg); color: var(--violet); border-color: rgba(167, 139, 250, 0.35); }
-.pill-warn { background: var(--warn-bg); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
-.pill-err { background: var(--err-bg); color: var(--err); border-color: rgba(248, 113, 113, 0.35); }
+.pill-teal { background: var(--teal-bg); color: var(--teal); border-color: rgba(94, 234, 212, 0.25); }
+.pill-indigo { background: var(--indigo-bg); color: var(--indigo); border-color: rgba(129, 140, 248, 0.25); }
+.pill-sky { background: var(--sky-bg); color: var(--sky); border-color: rgba(125, 211, 252, 0.25); }
+.pill-lavender { background: var(--lavender-bg); color: var(--lavender); border-color: rgba(183, 148, 244, 0.25); }
+.pill-amber { background: var(--amber-bg); color: var(--amber); border-color: rgba(246, 173, 85, 0.28); }
+.pill-coral { background: var(--coral-bg); color: var(--coral); border-color: rgba(248, 113, 113, 0.28); }
 
-.cov-list { display: flex; flex-direction: column; gap: 0.7rem; }
-.cov-row { display: flex; flex-direction: column; gap: 0.3rem; }
-.cov-row-head {
-  display: flex; justify-content: space-between; gap: 0.5rem; font-size: 0.84rem;
-  font-variant-numeric: tabular-nums;
-}
-.cov-bar {
-  display: flex; height: 8px; width: 100%; border-radius: 999px;
-  overflow: hidden; background: var(--surface-2);
-}
-.seg-obs { background: var(--ok); }
-.seg-asleep { background: #475569; }
-.seg-paused { background: var(--warn); }
-.seg-stopped { background: #fb923c; }
-.seg-missing { background: var(--err); }
-.cov-meta { font-size: 0.78rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
-
-.devices-strip {
-  display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 1rem;
-}
-.dev-chip {
-  display: inline-flex; align-items: center; gap: 0.45rem;
-  padding: 0.42rem 0.75rem; border-radius: 999px;
+.swimlane-card {
   background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 1.05rem 1.2rem;
+  margin-bottom: 1.05rem;
+}
+.section-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 0.6rem; margin-bottom: 0.75rem;
+}
+.section-title { font-size: 0.94rem; font-weight: 650; }
+.muted-inline { font-size: 0.78rem; color: var(--text-muted); margin-left: 0.55rem; }
+.muted-note { font-size: 0.82rem; color: var(--text-muted); }
+.swim-legend { display: flex; flex-wrap: wrap; gap: 0.7rem; font-size: 0.74rem; color: var(--text-dim); }
+.leg-item { display: inline-flex; align-items: center; gap: 0.35rem; }
+.swimlane-scroll { overflow-x: auto; }
+.swim-svg { width: 100%; min-width: 620px; height: auto; display: block; }
+
+.two-col {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem; margin-bottom: 1.05rem;
+}
+
+.donut-wrap {
+  display: flex; align-items: center; gap: 1.15rem; flex-wrap: wrap;
+}
+.donut-svg { width: 112px; height: 112px; flex-shrink: 0; }
+.donut-legend { flex: 1; min-width: 170px; display: flex; flex-direction: column; gap: 0.42rem; }
+.legend-row {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 0.81rem; font-variant-numeric: tabular-nums;
+}
+.legend-left { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--text); }
+.legend-right { color: var(--text-dim); }
+.legend-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+
+.app-bars { display: flex; flex-direction: column; gap: 0.58rem; }
+.app-bar-row { display: flex; flex-direction: column; gap: 0.24rem; }
+.app-bar-head {
+  display: flex; justify-content: space-between; align-items: center;
   font-size: 0.82rem; font-variant-numeric: tabular-nums;
 }
-.dot { width: 8px; height: 8px; border-radius: 999px; background: var(--ok); }
-.dot-warn { background: var(--warn); }
+.app-bar-track {
+  height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden;
+}
+.app-bar-fill { height: 100%; border-radius: 999px; }
+
+.cov-list { display: flex; flex-direction: column; gap: 0.8rem; }
+.cov-row-head {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 0.84rem; margin-bottom: 0.3rem; font-variant-numeric: tabular-nums;
+}
+.cov-bar {
+  display: flex; height: 10px; border-radius: 999px; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.seg-obs { background: var(--teal); }
+.seg-asleep { background: #475569; }
+.seg-paused { background: var(--sky); }
+.seg-stopped { background: var(--amber); }
+.seg-missing { background: var(--coral); }
+.cov-meta {
+  font-size: 0.76rem; color: var(--text-dim); margin-top: 0.25rem;
+  font-variant-numeric: tabular-nums;
+}
 
 .filters-card {
   display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 0.85rem 1rem; margin-bottom: 0.85rem;
+  padding: 0.9rem 1.05rem; margin-bottom: 0.9rem;
 }
-label { display: flex; flex-direction: column; font-size: 0.78rem; color: var(--text-dim); gap: 0.3rem; font-weight: 500; }
+label { display: flex; flex-direction: column; font-size: 0.76rem; color: var(--text-dim); gap: 0.28rem; font-weight: 500; }
 select, input[type="text"], input[type="number"] {
   background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-  border-radius: 8px; padding: 0.45rem 0.65rem; font-size: 0.86rem;
+  border-radius: 10px; padding: 0.45rem 0.68rem; font-size: 0.85rem;
 }
 button {
-  background: var(--cyan); color: #06131f; font-weight: 650; border: none;
-  border-radius: 8px; padding: 0.48rem 0.9rem; font-size: 0.86rem; cursor: pointer;
+  background: var(--teal); color: #051816; font-weight: 650; border: none;
+  border-radius: 10px; padding: 0.48rem 0.95rem; font-size: 0.85rem; cursor: pointer;
 }
-button:hover { filter: brightness(1.08); }
-button.btn-subtle { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+button:hover { filter: brightness(1.06); }
 
-.meta-bar { font-size: 0.82rem; color: var(--text-dim); margin: 0.25rem 0 0.7rem; font-variant-numeric: tabular-nums; }
+.meta-bar { font-size: 0.8rem; color: var(--text-dim); margin: 0.2rem 0 0.7rem; font-variant-numeric: tabular-nums; }
 .event-list { display: flex; flex-direction: column; gap: 0.55rem; }
 .event-card {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
   padding: 0.75rem 0.95rem;
 }
-.event-card-quiet { background: #0f1520; border-color: #1d2738; }
+.event-card-quiet { background: #10151f; border-color: #1c2433; }
 .event-top {
   display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
   gap: 0.5rem;
 }
-.event-left { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
-.event-title { font-weight: 600; font-size: 0.93rem; }
-.event-right { display: flex; align-items: center; gap: 0.5rem; font-size: 0.82rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
-.event-sub { font-size: 0.81rem; color: var(--text-dim); margin-top: 0.25rem; font-variant-numeric: tabular-nums; }
+.event-left { display: flex; flex-wrap: wrap; align-items: center; gap: 0.42rem; }
+.event-title { font-weight: 600; font-size: 0.91rem; }
+.event-right { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.event-sub { font-size: 0.8rem; color: var(--text-dim); margin-top: 0.25rem; font-variant-numeric: tabular-nums; }
 
 .gap-card {
-  border: 1px dashed var(--border); border-radius: 12px; padding: 0.65rem 0.95rem;
-  font-size: 0.84rem; background: rgba(18, 24, 36, 0.55);
+  border: 1px dashed var(--border); border-radius: 14px; padding: 0.65rem 0.95rem;
+  font-size: 0.83rem; background: rgba(18, 23, 33, 0.55);
 }
-.gap-unexplained { border-color: var(--warn); background: rgba(251, 191, 36, 0.06); }
+.gap-unexplained { border-color: var(--amber); background: rgba(246, 173, 85, 0.06); }
 
-details.tech-details { margin-top: 0.4rem; }
-details.tech-details > summary {
-  cursor: pointer; font-size: 0.76rem; color: var(--text-muted); user-select: none;
-}
-details.tech-details > summary:hover { color: var(--text-dim); }
+details.tech-details { margin-top: 0.35rem; }
+details.tech-details > summary { cursor: pointer; font-size: 0.75rem; color: var(--text-muted); user-select: none; }
 pre.json {
-  margin: 0.4rem 0 0; padding: 0.55rem 0.65rem; background: #090d14;
-  border: 1px solid var(--border); border-radius: 8px;
-  font-size: 0.76rem; color: #cbd5e1; overflow-x: auto;
+  margin: 0.4rem 0 0; padding: 0.55rem 0.65rem; background: #090c11;
+  border: 1px solid var(--border); border-radius: 10px;
+  font-size: 0.75rem; color: #cbd5e1; overflow-x: auto;
 }
-.doom-form {
-  margin-top: 0.6rem; display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: flex-end;
-}
-.doom-session { font-size: 0.84rem; padding: 0.35rem 0; border-bottom: 1px solid #1d2738; }
+.doom-form { margin-top: 0.6rem; display: flex; flex-wrap: wrap; gap: 0.55rem; align-items: flex-end; }
+.doom-session { font-size: 0.83rem; padding: 0.36rem 0; border-bottom: 1px solid var(--border); }
 .doom-session:last-of-type { border-bottom: none; }
 .empty {
   padding: 2rem; border: 1px dashed var(--border); border-radius: var(--radius);
   text-align: center; color: var(--text-dim);
 }
+.mobile-nav { display: none; }
+
+@media (max-width: 960px) {
+  .app-layout { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+  .main-area { padding: 1rem 1rem 5.4rem; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .two-col { grid-template-columns: 1fr; }
+  .mobile-nav {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    background: rgba(14, 18, 25, 0.96); backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border);
+    padding: 0.35rem 0.4rem calc(0.45rem + env(safe-area-inset-bottom));
+  }
+  .mob-item {
+    display: flex; flex-direction: column; align-items: center; gap: 0.15rem;
+    padding: 0.35rem; border-radius: 10px; font-size: 0.72rem;
+    color: var(--text-dim); font-weight: 500;
+  }
+  .mob-item.active { color: var(--teal); font-weight: 650; }
+}
+@media (max-width: 560px) {
+  .kpi-grid { grid-template-columns: 1fr; }
+}
 "#;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DashboardQuery {
+    #[serde(default)]
+    pub day: Option<String>,
+    #[serde(default)]
+    pub tab: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
 
 /// `GET /static/htmx.min.js` — serves the locally vendored htmx bundle from binary memory.
 pub async fn htmx_js() -> impl IntoResponse {
@@ -219,47 +384,96 @@ pub async fn htmx_js() -> impl IntoResponse {
     )
 }
 
-/// `GET /` — server-rendered hub overview and timeline using Maud and htmx.
+/// `GET /` — Calm Oura-style server-rendered hub overview, timeline, system health, and settings.
 pub async fn index(
     State(pool): State<SqlitePool>,
-    Query(filter): Query<EventQuery>,
+    Query(query): Query<DashboardQuery>,
 ) -> Result<Html<String>, Response> {
-    let events = queries::list_events(&pool, &filter)
-        .await
-        .map_err(internal_err)?;
-    let sources = queries::list_distinct_sources(&pool)
-        .await
-        .map_err(internal_err)?;
-    let devices_list = queries::list_device_views(&pool)
-        .await
-        .map_err(internal_err)?;
-    let music_summary = queries::get_music_summary(&pool)
-        .await
-        .map_err(internal_err)?;
-    let steps_summary = queries::get_steps_summary(&pool)
-        .await
-        .map_err(internal_err)?;
-    let rich = queries::get_hub_rich_overview(&pool)
-        .await
-        .map_err(internal_err)?;
-    let sleep_summary = sleep::compute_inferred_sleep(&pool, 7)
-        .await
-        .map_err(internal_err)?;
-    let connectors = queries::list_connectors(&pool)
-        .await
-        .map_err(internal_err)?;
-    let coverage = queries::list_coverage(&pool, &CoverageQuery { limit: Some(8), ..Default::default() })
-        .await
-        .map_err(internal_err)?;
-    let (doom_cfg, doom_sessions) =
-        doomscroll::detect_doomscroll_sessions(&pool, &DoomscrollQuery::default())
-            .await
-            .map_err(internal_err)?;
+    let event_filter = EventQuery {
+        source: query.source.clone(),
+        device: query.device.clone(),
+        limit: query.limit,
+        ..Default::default()
+    };
+    let has_event_filter = event_filter.clean_source().is_some()
+        || event_filter.clean_device().is_some()
+        || query.limit.is_some();
+    let active_tab = match query.tab.as_deref().map(str::trim) {
+        Some("timeline" | "health" | "settings") => query.tab.as_deref().unwrap_or("overview"),
+        Some("overview") => "overview",
+        _ if has_event_filter => "timeline",
+        _ => "overview",
+    };
+
+    let preview_or_full_filter = if active_tab == "timeline" {
+        event_filter.clone()
+    } else if active_tab == "overview" {
+        EventQuery {
+            limit: Some(5),
+            ..Default::default()
+        }
+    } else {
+        EventQuery {
+            limit: Some(1),
+            ..Default::default()
+        }
+    };
+
+    let cov_q = CoverageQuery {
+        limit: Some(12),
+        ..Default::default()
+    };
+
+    let (
+        insights,
+        devices_list,
+        rich,
+        music_summary,
+        steps_summary,
+        connectors,
+        coverage,
+        events,
+        sources,
+    ) = tokio::try_join!(
+        queries::get_day_insights(&pool, query.day.as_deref()),
+        queries::list_device_views(&pool),
+        queries::get_hub_rich_overview(&pool),
+        queries::get_music_summary(&pool),
+        queries::get_steps_summary(&pool),
+        queries::list_connectors(&pool),
+        queries::list_coverage(&pool, &cov_q),
+        queries::list_events(&pool, &preview_or_full_filter),
+        queries::list_distinct_sources(&pool),
+    )
+    .map_err(internal_err)?;
+
+    let doom_q = DoomscrollQuery {
+        from_utc_ms: Some(insights.day_start_utc_ms),
+        to_utc_ms: Some(insights.day_end_utc_ms),
+        ..Default::default()
+    };
+    let ((doom_cfg, doom_sessions), cross_analytics) = tokio::try_join!(
+        async {
+            doomscroll::detect_doomscroll_sessions(&pool, &doom_q)
+                .await
+                .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+        },
+        analytics::compute_cross_signal_analytics_with_sleep(
+            &pool,
+            query.day.as_deref(),
+            14,
+            &insights.sleep_summary,
+        ),
+    )
+    .map_err(internal_err)?;
     let timeline_items = queries::build_timeline_items(&events);
 
-    let selected_source = filter.clean_source().unwrap_or("");
-    let selected_device = filter.clean_device().unwrap_or("");
-    let selected_limit = filter.clamped_limit();
+    let tab_title = match active_tab {
+        "timeline" => "Timeline & Events",
+        "health" => "System & Sync Health",
+        "settings" => "Settings & Devices",
+        _ => "Daily Overview",
+    };
 
     let page = html! {
         (DOCTYPE)
@@ -267,81 +481,25 @@ pub async fn index(
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (PROJECT_NAME) " — Overview & Timeline" }
+                title { (PROJECT_NAME) " — " (tab_title) }
                 style { (maud::PreEscaped(BASE_CSS)) }
                 script src="/static/htmx.min.js" {}
             }
             body {
-                main class="shell" {
-                    header class="topbar" {
-                        div class="brand" {
-                            span class="brand-dot" aria-hidden="true" {}
-                            div {
-                                h1 { (PROJECT_NAME) }
-                                p class="subtitle" { "Self-hosted Tailscale activity, phone steps, coverage & music hub" }
-                            }
+                div class="app-layout" {
+                    (render_sidebar(active_tab, &insights, &devices_list, events.len()))
+                    main class="main-area" {
+                        (render_topbar(tab_title, active_tab, &insights))
+
+                        @match active_tab {
+                            "timeline" => (render_timeline_tab(&sources, &devices_list, &event_filter, &timeline_items, events.len())),
+                            "health" => (render_health_tab(&insights, &coverage, &rich, &connectors, &devices_list)),
+                            "settings" => (render_settings_tab(&doom_cfg, &doom_sessions, &devices_list)),
+                            _ => (render_overview_tab(&insights, &cross_analytics, &steps_summary, &rich, &insights.sleep_summary, &music_summary, &connectors, &doom_cfg, &doom_sessions, &timeline_items)),
                         }
-                        nav class="api-nav" aria-label="JSON API endpoints" {
-                            a class="api-pill" href="/v1/events" { "/v1/events" }
-                            a class="api-pill" href="/v1/devices" { "/v1/devices" }
-                            a class="api-pill" href="/v1/coverage" { "/v1/coverage" }
-                            a class="api-pill" href="/v1/doomscroll" { "/v1/doomscroll" }
-                            a class="api-pill" href="/v1/sleep" { "/v1/sleep" }
-                            a class="api-pill" href="/v1/connectors" { "/v1/connectors" }
-                        }
-                    }
-
-                    (render_kpi_grid(&coverage, &steps_summary, &rich, &sleep_summary, &music_summary, &connectors))
-                    (render_devices_strip(&devices_list))
-
-                    div class="two-col" {
-                        (render_coverage_summary(&coverage))
-                        (render_doomscroll_summary(&doom_cfg, &doom_sessions))
-                    }
-
-                    form class="filters-card"
-                        hx-get="/partials/events"
-                        hx-target="#events-list"
-                        hx-trigger="change, submit"
-                    {
-                        label {
-                            "Source"
-                            select name="source" {
-                                option value="" selected[selected_source.is_empty()] { "All sources" }
-                                @for src in &sources {
-                                    option value=(src) selected[selected_source == src] { (src) }
-                                }
-                            }
-                        }
-
-                        label {
-                            "Device"
-                            select name="device" {
-                                option value="" selected[selected_device.is_empty()] { "All devices" }
-                                @for dev in &devices_list {
-                                    option value=(dev.name) selected[selected_device == dev.name || selected_device == dev.id] {
-                                        (dev.name) " (" (dev.kind) ")"
-                                    }
-                                }
-                            }
-                        }
-
-                        label {
-                            "Limit"
-                            select name="limit" {
-                                @for opt in [50_i64, 100, 200] {
-                                    option value=(opt) selected[selected_limit == opt] { (opt) }
-                                }
-                            }
-                        }
-
-                        button type="submit" { "Refresh" }
-                    }
-
-                    div id="events-list" {
-                        (render_timeline_list(&timeline_items, events.len()))
                     }
                 }
+                (render_mobile_nav(active_tab, &insights.day))
             }
         }
     };
@@ -358,7 +516,9 @@ pub async fn events_partial(
         .await
         .map_err(internal_err)?;
     let timeline_items = queries::build_timeline_items(&events);
-    Ok(Html(render_timeline_list(&timeline_items, events.len()).into_string()))
+    Ok(Html(
+        render_timeline_list(&timeline_items, events.len()).into_string(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,183 +602,653 @@ pub async fn update_doomscroll_settings(
     verify_same_origin(&headers)?;
     doomscroll::save_config(&pool, Some(&form.packages), Some(form.threshold_mins))
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid doomscroll settings: {e}")).into_response())?;
-    Ok(Redirect::to("/"))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid doomscroll settings: {e}"),
+            )
+                .into_response()
+        })?;
+    Ok(Redirect::to("/?tab=settings"))
 }
 
-fn render_kpi_grid(
-    coverage: &[CoverageView],
+fn render_sidebar(
+    active_tab: &str,
+    insights: &DayInsights,
+    devices: &[DeviceView],
+    events_count: usize,
+) -> Markup {
+    let now_ms = devices::now_utc_ms();
+    let tab_href = |t: &str| format!("/?tab={t}&day={}", insights.day);
+    let nav_items = [
+        ("overview", "Overview", String::new()),
+        ("timeline", "Timeline", format!("{events_count}")),
+        ("health", "Health & Sync", format!("{} dev", devices.len())),
+        ("settings", "Settings", String::new()),
+    ];
+
+    html! {
+        aside class="sidebar" {
+            div {
+                div class="brand" {
+                    span class="brand-ring" aria-hidden="true" {}
+                    div {
+                        h1 { (PROJECT_NAME) }
+                        div class="brand-sub" { "Tailscale Personal Hub" }
+                    }
+                }
+                nav class="nav-group" aria-label="Primary navigation" {
+                    @for (key, label, badge) in &nav_items {
+                        a class=(if active_tab == *key { "nav-link active" } else { "nav-link" })
+                          href=(tab_href(key)) {
+                            span { (label) }
+                            @if !badge.is_empty() {
+                                span class="nav-badge" { (badge) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div class="sidebar-foot" {
+                div class="side-devices" {
+                    @for d in devices {
+                        @let fresh = d.last_seen_utc_ms.is_some_and(|t| now_ms - t < 30 * 60_000);
+                        div class="side-dev" {
+                            span {
+                                span class=(if !d.revoked && fresh { "dot" } else { "dot dot-warn" }) {}
+                                strong style="color:var(--text);font-weight:600;" { (d.name) }
+                            }
+                            span style="color:var(--text-muted);" {
+                                @if let Some(seen) = d.last_seen_utc_ms {
+                                    (format_relative_age(now_ms, seen))
+                                } @else {
+                                    "waiting"
+                                }
+                            }
+                        }
+                    }
+                }
+                div class="api-mini" {
+                    a class="api-pill" href="/v1/events" { "events" }
+                    a class="api-pill" href="/v1/devices" { "devices" }
+                    a class="api-pill" href="/v1/coverage" { "coverage" }
+                    a class="api-pill" href="/v1/doomscroll" { "doomscroll" }
+                    a class="api-pill" href="/v1/sleep" { "sleep" }
+                    a class="api-pill" href="/v1/analytics" { "analytics" }
+                    a class="api-pill" href="/v1/connectors" { "connectors" }
+                }
+            }
+        }
+    }
+}
+
+fn render_mobile_nav(active_tab: &str, day: &str) -> Markup {
+    let items = [
+        ("overview", "Overview"),
+        ("timeline", "Timeline"),
+        ("health", "Health"),
+        ("settings", "Settings"),
+    ];
+    html! {
+        nav class="mobile-nav" aria-label="Mobile navigation" {
+            @for (key, label) in items {
+                a class=(if active_tab == key { "mob-item active" } else { "mob-item" })
+                  href=(format!("/?tab={key}&day={day}")) {
+                    span { (label) }
+                }
+            }
+        }
+    }
+}
+
+fn render_topbar(title: &str, active_tab: &str, insights: &DayInsights) -> Markup {
+    html! {
+        header class="topbar" {
+            h2 class="page-title" { (title) }
+            div class="day-switcher" {
+                a class="day-btn" href=(format!("/?tab={active_tab}&day={}", insights.prev_day)) aria-label="Previous day" { "‹" }
+                form class="day-date-form" method="get" action="/" {
+                    input type="hidden" name="tab" value=(active_tab);
+                    input type="date" name="day" value=(insights.day) onchange="this.form.submit()";
+                }
+                @if !insights.is_today {
+                    a class="day-btn" href=(format!("/?tab={active_tab}&day={}", insights.next_day)) aria-label="Next day" { "›" }
+                    a class="day-btn" href=(format!("/?tab={active_tab}")) { "Today" }
+                } @else {
+                    span class="day-btn" style="opacity:0.35;pointer-events:none;" { "›" }
+                }
+            }
+        }
+    }
+}
+
+fn render_overview_tab(
+    insights: &DayInsights,
+    cross_analytics: &AnalyticsSummaryResponse,
     steps: &StepsSummary,
     rich: &HubRichOverview,
     sleep: &SleepSummaryResponse,
     music: &MusicSummary,
     connectors: &[ConnectorView],
+    doom_cfg: &DoomscrollConfig,
+    doom_sessions: &[DoomscrollSession],
+    timeline_items: &[TimelineItem],
 ) -> Markup {
-    let latest_laptop = coverage.iter().find(|c| c.device_kind == "laptop");
-    let latest_phone = coverage.iter().find(|c| c.device_kind == "phone");
+    let total_doom_secs: i64 = doom_sessions.iter().map(|s| s.active_duration_secs).sum();
+    let narrative = charts::build_daily_narrative(insights, doom_sessions.len(), total_doom_secs);
+
+    let trend_labels: Vec<String> = insights.trends_7d.iter().map(|t| t.short_label.clone()).collect();
+    let focus_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.laptop_focus_secs / 60).collect();
+    let phone_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.phone_screen_secs / 60).collect();
+    let sleep_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.sleep_secs / 60).collect();
+    let steps_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.steps).collect();
+
+    let day_sleep = if insights.sleep_secs > 0 {
+        insights.sleep_secs
+    } else if insights.is_today {
+        sleep.nights.first().map(|n| n.duration_secs).unwrap_or(0)
+    } else {
+        0
+    };
+    let day_steps = if insights.steps_day > 0 {
+        insights.steps_day
+    } else if insights.is_today {
+        steps.steps_today
+    } else {
+        0
+    };
+
+    let cat_pairs: Vec<(String, i64)> = insights
+        .laptop_categories
+        .iter()
+        .map(|c| (c.category.clone(), c.duration_secs))
+        .collect();
 
     html! {
-        section class="kpi-grid" aria-label="Daily overview" {
-            article class="card kpi-card" {
-                div class="kpi-label" {
-                    span { "Laptop Focus" }
-                    @if let Some(bat) = rich.laptop_battery_pct {
-                        @let ac_tag = if rich.laptop_on_ac == Some(true) { " AC" } else { " Bat" };
-                        span class="pill pill-ok" { (bat) "%" (ac_tag) }
-                    } @else if let Some(l) = latest_laptop {
-                        span class="pill pill-ok" { (l.device_name) }
-                    }
-                }
-                @if let Some(l) = latest_laptop {
-                    div class="kpi-value" { (format_duration(l.observed_secs * 1000)) }
-                    div class="kpi-sub" {
-                        @if !rich.laptop_categories.is_empty() {
-                            @for (i, c) in rich.laptop_categories.iter().take(3).enumerate() {
-                                @if i > 0 { " · " }
-                                (c.category) " " (format_duration(c.duration_secs * 1000))
-                            }
-                        } @else {
-                            (l.day) " · asleep " (format_duration(l.asleep_secs * 1000))
-                        }
-                        @if rich.laptop_audio_playing || rich.laptop_mic_in_use {
-                            " · media/call active"
-                        }
-                    }
-                } @else {
-                    div class="kpi-value" { "—" }
-                    div class="kpi-sub" { "No laptop coverage yet" }
-                }
-            }
+        // 1. Oura-style Daily Narrative Banner
+        section class="narrative-card" {
+            div class="narrative-eyebrow" { "Daily Digest · " (insights.day) }
+            p class="narrative-text" { (narrative) }
+        }
 
+        // 2. Headline Wellness & Activity KPI Cards + 7-Day Trend Sparklines
+        section class="kpi-grid" aria-label="Daily KPIs and 7-day trends" {
             article class="card kpi-card" {
-                div class="kpi-label" {
-                    span { "Phone Active" }
-                    @if let Some(bat) = rich.phone_battery_pct {
-                        @let chg = if rich.phone_is_charging == Some(true) { " ⚡" } else { "" };
-                        span class="pill pill-cyan" { (bat) "%" (chg) }
-                    } @else if let Some(p) = latest_phone {
-                        span class="pill pill-cyan" { (p.device_name) }
+                div class="kpi-top" {
+                    span { "LAPTOP FOCUS" }
+                    @if let Some(b) = rich.laptop_battery_pct {
+                        span class="pill pill-teal" { (b) "%" (if rich.laptop_on_ac == Some(true) { " AC" } else { "" }) }
+                    } @else {
+                        span class="pill pill-teal" { "G15" }
                     }
                 }
-                @if let Some(p) = latest_phone {
-                    div class="kpi-value" { (format_duration(p.observed_secs * 1000)) }
-                    div class="kpi-sub" {
-                        "standby " (format_duration(p.asleep_secs * 1000))
-                        " · " (rich.phone_notifications_today) " ping(s)"
-                    }
-                } @else {
-                    div class="kpi-value" { "—" }
-                    div class="kpi-sub" { "No phone coverage yet" }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (format_duration(insights.laptop_focus_secs * 1000)) }
+                    (charts::render_7d_bars_svg(&focus_series, &trend_labels, "#5eead4", "#234543"))
                 }
-            }
-
-            article class="card kpi-card" {
-                div class="kpi-label" {
-                    span { "Steps Today" }
-                    span class="pill pill-cyan" { "Health Connect" }
-                }
-                div class="kpi-value" { (steps.steps_today) }
                 div class="kpi-sub" {
-                    "7d total: " (steps.steps_last_7d)
-                    @if let Some(origin) = &steps.primary_origin {
-                        " · " (origin)
+                    @if insights.laptop_input_secs > 0 {
+                        "Active input " (format_duration(insights.laptop_input_secs * 1000))
+                    } @else {
+                        "7-day minutes trend"
+                    }
+                    @if rich.laptop_audio_playing || rich.laptop_mic_in_use {
+                        " · media active"
                     }
                 }
             }
 
             article class="card kpi-card" {
-                div class="kpi-label" {
-                    span { "Sleep Estimate" }
-                    span class="pill pill-violet" { "Rough est." }
-                }
-                @if let Some(last_night) = sleep.nights.first() {
-                    div class="kpi-value" { (format_duration(last_night.duration_secs * 1000)) }
-                    div class="kpi-sub" {
-                        (last_night.wake_day)
-                        " · 7d avg " (format_duration(sleep.avg_sleep_secs * 1000))
+                div class="kpi-top" {
+                    span { "PHONE SCREEN" }
+                    @if let Some(b) = rich.phone_battery_pct {
+                        span class="pill pill-lavender" { (b) "%" (if rich.phone_is_charging == Some(true) { " ⚡" } else { "" }) }
+                    } @else {
+                        span class="pill pill-lavender" { "A33" }
                     }
-                } @else {
-                    div class="kpi-value" { "—" }
-                    div class="kpi-sub" { "Inferred once >= 3h overnight screen-off recorded" }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (format_duration(insights.phone_screen_secs * 1000)) }
+                    (charts::render_7d_bars_svg(&phone_series, &trend_labels, "#b794f4", "#322949"))
+                }
+                div class="kpi-sub" {
+                    (insights.phone_notifications) " notification(s)"
+                    @if let Some((top_n_app, top_n_cnt)) = insights.phone_notif_apps.first() {
+                        " · top " (top_n_app) " (" (top_n_cnt) ")"
+                    }
                 }
             }
 
-            (render_music_summary(music, connectors))
-        }
-    }
-}
+            article class="card kpi-card" {
+                div class="kpi-top" {
+                    span { "REST & SLEEP (EST.)" }
+                    @if let Some((_, _, chg, conf)) = &insights.sleep_window {
+                        span class="pill pill-indigo" {
+                            (conf) (if *chg { " · ⚡" } else { "" })
+                        }
+                    } @else {
+                        span class="pill" { "Standby" }
+                    }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" {
+                        @if day_sleep > 0 { (format_duration(day_sleep * 1000)) } @else { "—" }
+                    }
+                    (charts::render_7d_bars_svg(&sleep_series, &trend_labels, "#818cf8", "#252b4a"))
+                }
+                div class="kpi-sub" {
+                    @if let Some((s, e, _, _)) = &insights.sleep_window {
+                        (format_local_time(*s, insights.tz_offset_secs)) " → " (format_local_time(*e, insights.tz_offset_secs))
+                    } @else {
+                        "7d avg " (format_duration(sleep.avg_sleep_secs * 1000))
+                    }
+                }
+            }
 
-fn render_devices_strip(devices_list: &[DeviceView]) -> Markup {
-    if devices_list.is_empty() {
-        return html! {};
-    }
-    let now_ms = devices::now_utc_ms();
+            article class="card kpi-card" {
+                div class="kpi-top" {
+                    span { "STEPS TODAY" }
+                    span class="pill pill-sky" { "Health Connect" }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (day_steps) }
+                    (charts::render_7d_bars_svg(&steps_series, &trend_labels, "#7dd3fc", "#21394b"))
+                }
+                div class="kpi-sub" {
+                    "7d total " (steps.steps_last_7d)
+                    @if let Some(orig) = insights.steps_origin.as_deref().or(steps.primary_origin.as_deref()) {
+                        " · " (orig)
+                    }
+                }
+            }
 
-    html! {
-        div class="devices-strip" aria-label="Registered devices" {
-            @for d in devices_list {
-                @let rel = d.last_seen_utc_ms.map(|ts| format_relative_age(now_ms, ts)).unwrap_or_else(|| "never".to_owned());
-                @let dot_cls = if d.revoked { "dot dot-warn" } else { "dot" };
-                div class="dev-chip" {
-                    span class=(dot_cls) aria-hidden="true" {}
-                    strong { (d.name) }
-                    span class="pill" { (d.kind) }
-                    span style="color:var(--text-dim)" { "seen " (rel) " · seq " (d.last_seq) }
+            (render_music_summary(insights, music, connectors))
+
+            article class="card kpi-card" {
+                div class="kpi-top" {
+                    span { "DOOMSCROLL WATCH" }
+                    @if doom_sessions.is_empty() {
+                        span class="pill pill-teal" { "Calm" }
+                    } @else {
+                        span class="pill pill-amber" { (doom_sessions.len()) " stretch" }
+                    }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" {
+                        @if doom_sessions.is_empty() { "0" } @else { (format_duration(total_doom_secs * 1000)) }
+                    }
+                }
+                div class="kpi-sub" {
+                    "Threshold " (doom_cfg.threshold_mins) "m · "
+                    a href=(format!("/?tab=settings&day={}", insights.day)) { "Configure feeds" }
                 }
             }
         }
-    }
-}
 
-fn render_doomscroll_summary(cfg: &DoomscrollConfig, sessions: &[DoomscrollSession]) -> Markup {
-    let pkg_csv = cfg.packages.join(", ");
-    html! {
+        // 3. 24-Hour Unified Cross-Device Rhythm Swimlane
+        (charts::render_24h_swimlane(insights, &doom_cfg.packages))
+
+        // 4. Cross-Signal Analytics & 14-Day Personal Baselines
+        (render_analytics_panel(cross_analytics))
+
+        // 5. Category Ring + Top Apps Breakdown
+        div class="two-col" {
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Laptop Focus Share" }
+                    span class="pill" { (insights.laptop_categories.len()) " categories" }
+                }
+                (charts::render_category_donut(
+                    &cat_pairs,
+                    &format_duration(insights.laptop_focus_secs * 1000),
+                    "laptop"
+                ))
+            }
+
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Top Apps Today" }
+                    span class="pill" { "Laptop + Phone" }
+                }
+                div class="two-col" style="margin-bottom:0;" {
+                    div {
+                        div class="kpi-top" style="margin-bottom:0.45rem;" { "Laptop" }
+                        (render_app_bars(&insights.laptop_top_apps, "#5eead4"))
+                    }
+                    div {
+                        div class="kpi-top" style="margin-bottom:0.45rem;" { "Phone" }
+                        (render_app_bars(&insights.phone_top_apps, "#b794f4"))
+                    }
+                }
+            }
+        }
+
+        // 5. Compact Recent Activity preview (keeps Overview scannable while linking to Timeline tab)
         section class="card" {
             div class="section-head" {
-                span class="section-title" { "Doomscroll Monitor" }
-                @if sessions.is_empty() {
-                    span class="pill pill-ok" { "0 sessions >= " (cfg.threshold_mins) "m" }
-                } @else {
-                    span class="pill pill-warn" { (sessions.len()) " session(s) >= " (cfg.threshold_mins) "m" }
-                }
+                span class="section-title" { "Recent Activity" }
+                a class="pill pill-sky" href=(format!("/?tab=timeline&day={}", insights.day)) { "Open full timeline →" }
             }
-            @if sessions.is_empty() {
-                p class="kpi-sub" style="margin:0 0 0.45rem;" {
-                    "No continuous feed stretches >= " (cfg.threshold_mins) "m detected across tracked apps."
-                }
+            @let preview: Vec<&TimelineItem> = timeline_items.iter().take(5).collect();
+            @if preview.is_empty() {
+                div class="muted-note" { "No recent timeline events recorded yet." }
             } @else {
-                @for s in sessions.iter().take(5) {
-                    div class="doom-session" {
-                        strong { (s.device_name) }
-                        " · " (format_duration(s.active_duration_secs * 1000))
-                        " (" (format_local_time(s.start_utc_ms, s.tz_offset_secs)) ")"
-                        @if !s.packages.is_empty() {
-                            " — "
-                            @for (i, p) in s.packages.iter().take(3).enumerate() {
-                                @if i > 0 { ", " }
-                                (p.package) " " (format_duration(p.duration_secs * 1000))
+                div class="event-list" {
+                    @for item in preview {
+                        @match item {
+                            TimelineItem::Event(merged) => (render_event_card(merged)),
+                            TimelineItem::Gap { kind, device_name, start_utc_ms, end_utc_ms, tz_offset_secs } => {
+                                (render_gap_card(*kind, device_name, *start_utc_ms, *end_utc_ms, *tz_offset_secs))
                             }
                         }
                     }
                 }
             }
-            details class="tech-details" {
-                summary {
-                    "Edit feed packages & threshold (" (cfg.packages.len()) " packages, " (cfg.threshold_mins) "m)"
+        }
+    }
+}
+
+fn render_analytics_panel(an: &AnalyticsSummaryResponse) -> Markup {
+    html! {
+        div class="two-col" {
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Cross-Signal Patterns" }
+                    span class="pill pill-teal" { (an.window_days) "d window" }
                 }
-                form method="post" action="/settings/doomscroll" class="doom-form" {
-                    label style="flex:1 1 260px;" {
-                        "Feed packages (comma-separated)"
-                        input type="text" name="packages" value=(pkg_csv) style="width:100%;" {}
+                @if an.insights.is_empty() {
+                    div class="muted-note" { "Collecting more focus, screen, and sleep signals to unlock cross-signal patterns." }
+                } @else {
+                    div class="app-bars" {
+                        @for item in &an.insights {
+                            @let pill_cls = match item.tone.as_str() {
+                                "positive" => "pill pill-teal",
+                                "warn" => "pill pill-amber",
+                                _ => "pill",
+                            };
+                            div class="doom-session" {
+                                div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;" {
+                                    strong { (item.headline) }
+                                    span class=(pill_cls) { (item.tone) }
+                                }
+                                div class="cov-meta" { (item.detail) }
+                            }
+                        }
                     }
-                    label {
-                        "Threshold (mins)"
-                        input type="number" name="threshold_mins" min="1" max="720" value=(cfg.threshold_mins) style="width:5.2rem;" {}
-                    }
-                    button type="submit" { "Save" }
                 }
-                div style="margin-top:0.35rem;color:var(--text-muted);font-size:0.76rem;" {
-                    "Optional (off by default): " (doomscroll::OPTIONAL_FEED_PACKAGES.join(", "))
+            }
+
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Today vs " (an.window_days) "-Day Baseline" }
+                    @if let Some(ratio) = an.focus_input_ratio_pct {
+                        span class="pill pill-sky" { (ratio) "% active laptop input" }
+                    } @else {
+                        span class="pill" { (an.phone_unlocks_day) " pickups" }
+                    }
+                }
+                div class="app-bars" {
+                    @for b in &an.baselines {
+                        @let today_lbl = if b.unit == "secs" { format_duration(b.today_value * 1000) } else { b.today_value.to_string() };
+                        @let base_lbl = if b.baseline_avg <= 0 {
+                            "building baseline".to_owned()
+                        } else if b.unit == "secs" {
+                            format!("avg {}", format_duration(b.baseline_avg * 1000))
+                        } else {
+                            format!("avg {} ({}d)", b.baseline_avg, b.sample_days)
+                        };
+                        div class="doom-session" style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;" {
+                            div {
+                                strong { (b.label) }
+                                div class="cov-meta" { (today_lbl) " · " (base_lbl) }
+                            }
+                            @if let Some(d) = b.delta_pct {
+                                @let cls = if d > 0 { "pill pill-teal" } else if d < 0 { "pill pill-amber" } else { "pill" };
+                                span class=(cls) { (if d > 0 { "+" } else { "" }) (d) "%" }
+                            } @else {
+                                span class="pill" { "—" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_app_bars(apps: &[AppDuration], accent: &str) -> Markup {
+    let max_secs = apps.iter().map(|a| a.duration_secs).max().unwrap_or(1).max(1);
+    html! {
+        @if apps.is_empty() {
+            div class="muted-note" { "None recorded yet" }
+        } @else {
+            div class="app-bars" {
+                @for app in apps.iter().take(5) {
+                    @let pct = ((app.duration_secs as f64 / max_secs as f64) * 100.0).clamp(4.0, 100.0);
+                    div class="app-bar-row" {
+                        div class="app-bar-head" {
+                            span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:145px;" { (app.name) }
+                            span style="color:var(--text-dim);" { (format_duration(app.duration_secs * 1000)) }
+                        }
+                        div class="app-bar-track" {
+                            div class="app-bar-fill" style=(format!("width:{pct:.1}%;background:{accent};")) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_timeline_tab(
+    sources: &[String],
+    devices: &[DeviceView],
+    filter: &EventQuery,
+    timeline_items: &[TimelineItem],
+    raw_count: usize,
+) -> Markup {
+    let selected_source = filter.clean_source().unwrap_or("");
+    let selected_device = filter.clean_device().unwrap_or("");
+    let selected_limit = filter.clamped_limit();
+
+    html! {
+        form class="filters-card"
+            hx-get="/partials/events"
+            hx-target="#events-list"
+            hx-trigger="change, submit"
+        {
+            label {
+                "Source"
+                select name="source" {
+                    option value="" selected[selected_source.is_empty()] { "All sources" }
+                    @for src in sources {
+                        option value=(src) selected[selected_source == src] { (src) }
+                    }
+                }
+            }
+
+            label {
+                "Device"
+                select name="device" {
+                    option value="" selected[selected_device.is_empty()] { "All devices" }
+                    @for dev in devices {
+                        option value=(dev.name) selected[selected_device == dev.name || selected_device == dev.id] {
+                            (dev.name) " (" (dev.kind) ")"
+                        }
+                    }
+                }
+            }
+
+            label {
+                "Limit"
+                select name="limit" {
+                    @for opt in [50_i64, 100, 200, 500] {
+                        option value=(opt) selected[selected_limit == opt] { (opt) }
+                    }
+                }
+            }
+
+            button type="submit" { "Refresh" }
+        }
+
+        div id="events-list" {
+            (render_timeline_list(timeline_items, raw_count))
+        }
+    }
+}
+
+fn render_health_tab(
+    insights: &DayInsights,
+    coverage: &[CoverageView],
+    rich: &HubRichOverview,
+    connectors: &[ConnectorView],
+    devices: &[DeviceView],
+) -> Markup {
+    let now_ms = devices::now_utc_ms();
+    html! {
+        div class="two-col" {
+            (render_coverage_summary(coverage))
+
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Laptop Telemetry & Overhead" }
+                    @if let Some(t) = insights.temp_latest_c {
+                        span class="pill pill-sky" { (format!("{t:.0}°C")) }
+                    }
+                }
+                (charts::render_polyline_svg(&insights.cpu_sparkline, "#5eead4", "24h laptop CPU trend"))
+                div class="cov-meta" style="margin-top:0.55rem;" {
+                    @if let Some((used, tot)) = insights.ram_latest_mb {
+                        "RAM " (format!("{:.1}/{:.1} GB", used / 1024.0, tot / 1024.0))
+                    }
+                    @if let Some(df) = rich.laptop_disk_free_pct {
+                        " · Disk free " (format!("{df:.0}%"))
+                    }
+                    @if let (Some(rx), Some(tx)) = (rich.laptop_net_rx_kb_s, rich.laptop_net_tx_kb_s) {
+                        " · Net ↓" (format!("{rx:.0}")) " ↑" (format!("{tx:.0}")) " KB/s"
+                    }
+                }
+                div class="cov-meta" {
+                    @if let (Some(ac), Some(ar)) = (insights.agent_cpu_latest_pct, insights.agent_ram_latest_mb) {
+                        "Agent overhead: CPU " (format!("{ac:.2}%")) " · RAM " (format!("{ar:.1} MB"))
+                    } @else {
+                        "Agent telemetry active"
+                    }
+                }
+                @if !insights.top_processes.is_empty() {
+                    div style="margin-top:0.65rem;" {
+                        div class="kpi-top" style="margin-bottom:0.35rem;" { "Latest top processes" }
+                        @for (name, cpu, ram) in &insights.top_processes {
+                            div class="legend-row" {
+                                span class="legend-left" { (name) }
+                                span class="legend-right" { (format!("{cpu:.1}% CPU · {ram:.0} MB")) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        div class="two-col" {
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Sync & Device Status" }
+                    span class="pill" { (devices.len()) " registered" }
+                }
+                @for d in devices {
+                    @let fresh = d.last_seen_utc_ms.is_some_and(|t| now_ms - t < 30 * 60_000);
+                    div class="doom-session" {
+                        div style="display:flex;justify-content:space-between;align-items:center;" {
+                            strong { (d.name) " (" (d.kind) ")" }
+                            span class=(if !d.revoked && fresh { "pill pill-teal" } else { "pill pill-amber" }) {
+                                @if d.revoked { "revoked" } @else if let Some(seen) = d.last_seen_utc_ms { (format_relative_age(now_ms, seen)) } @else { "never seen" }
+                            }
+                        }
+                        div class="cov-meta" { "prefix " (d.token_prefix) " · seq " (d.last_seq) }
+                    }
+                }
+            }
+
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Pull Connectors" }
+                    span class="pill pill-indigo" { "ListenBrainz" }
+                }
+                @if connectors.is_empty() {
+                    div class="muted-note" { "No external pull connectors active." }
+                } @else {
+                    @for c in connectors {
+                        div class="doom-session" {
+                            div style="display:flex;justify-content:space-between;" {
+                                strong { (c.connector) }
+                                @if let Some(err) = &c.last_error {
+                                    span class="pill pill-coral" { (err) }
+                                } @else if c.backfill_done {
+                                    span class="pill pill-teal" { "Synced" }
+                                } @else {
+                                    span class="pill pill-sky" { "Backfilling" }
+                                }
+                            }
+                            @if let Some(ok) = c.last_success_utc_ms {
+                                div class="cov-meta" { "Last success " (format_relative_age(now_ms, ok)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_settings_tab(
+    cfg: &DoomscrollConfig,
+    sessions: &[DoomscrollSession],
+    devices: &[DeviceView],
+) -> Markup {
+    let pkg_csv = cfg.packages.join(", ");
+    html! {
+        div class="two-col" {
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Doomscroll Detection Rules" }
+                    span class="pill pill-amber" { (cfg.threshold_mins) "m threshold" }
+                }
+                p class="muted-note" {
+                    "Continuous phone feed stretches (>= threshold, <= 60s app bounce gaps) highlight in Overview and 24h Rhythm."
+                }
+                @if !sessions.is_empty() {
+                    @for s in sessions.iter().take(4) {
+                        @let top_pkg = s.packages.first().map(|p| p.package.as_str()).unwrap_or("feed apps");
+                        div class="doom-session" {
+                            strong { (s.device_name) } " · " (format_duration(s.active_duration_secs * 1000))
+                            span style="color:var(--text-muted);" { " (" (top_pkg) ")" }
+                        }
+                    }
+                }
+                form class="doom-form" method="post" action="/settings/doomscroll" {
+                    label style="flex:1;min-width:220px;" {
+                        "Feed packages (comma-separated) · optional: " (doomscroll::OPTIONAL_FEED_PACKAGES.join(", "))
+                        input type="text" name="packages" value=(pkg_csv);
+                    }
+                    label style="width:110px;" {
+                        "Threshold (m)"
+                        input type="number" name="threshold_mins" min="1" max="720" value=(cfg.threshold_mins);
+                    }
+                    button type="submit" { "Save Rules" }
+                }
+            }
+
+            section class="card" {
+                div class="section-head" {
+                    span class="section-title" { "Privacy & Security Posture" }
+                    span class="pill pill-teal" { "Tailscale-only" }
+                }
+                div class="app-bars" {
+                    div class="cov-meta" { "• Allow-listed metadata schemas only — zero window titles, URLs, paths, or keystrokes." }
+                    div class="cov-meta" { "• Android notifications use UsageEvents package interruption counts only (no NotificationListenerService)." }
+                    div class="cov-meta" { "• Same-origin CSRF validation active on POST /settings/doomscroll." }
+                    div class="cov-meta" { "• Active devices: " (devices.len()) " registered with SHA-256 hashed bearer tokens." }
                 }
             }
         }
@@ -626,71 +1256,125 @@ fn render_doomscroll_summary(cfg: &DoomscrollConfig, sessions: &[DoomscrollSessi
 }
 
 fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
-    if coverage.is_empty() {
-        return html! {
-            section class="card" {
-                div class="section-head" {
-                    span class="section-title" { "Device Coverage" }
-                }
-                p class="kpi-sub" style="margin:0;" { "Coverage rows appear once devices send events." }
-            }
-        };
-    }
-
     html! {
         section class="card" {
             div class="section-head" {
                 span class="section-title" { "Device Coverage" }
                 span class="pill" { "Derived from events" }
             }
-            div class="cov-list" {
-                @for row in coverage {
-                    @let total = (row.observed_secs + row.asleep_secs + row.paused_secs + row.agent_stopped_secs + row.missing_secs).max(1) as f64;
-                    @let p_obs = (row.observed_secs as f64 / total) * 100.0;
-                    @let p_asl = (row.asleep_secs as f64 / total) * 100.0;
-                    @let p_pau = (row.paused_secs as f64 / total) * 100.0;
-                    @let p_stp = (row.agent_stopped_secs as f64 / total) * 100.0;
-                    @let p_mis = (row.missing_secs as f64 / total) * 100.0;
-                    @let asleep_label = if row.device_kind == "phone" { "standby " } else { "asleep " };
-                    div class="cov-row" {
-                        div class="cov-row-head" {
-                            span {
-                                strong { (row.device_name) }
-                                " · " (row.day)
+            @if coverage.is_empty() {
+                div class="muted-note" { "No coverage rows computed yet." }
+            } @else {
+                div class="cov-list" {
+                    @for row in coverage.iter().take(6) {
+                        @let total = (row.observed_secs + row.asleep_secs + row.paused_secs + row.agent_stopped_secs + row.missing_secs).max(1) as f64;
+                        @let p_obs = (row.observed_secs as f64 / total) * 100.0;
+                        @let p_asl = (row.asleep_secs as f64 / total) * 100.0;
+                        @let p_pau = (row.paused_secs as f64 / total) * 100.0;
+                        @let p_stp = (row.agent_stopped_secs as f64 / total) * 100.0;
+                        @let p_mis = (row.missing_secs as f64 / total) * 100.0;
+                        @let asleep_label = if row.device_kind == "phone" { "standby " } else { "asleep " };
+                        div class="cov-row" {
+                            div class="cov-row-head" {
+                                span {
+                                    strong { (row.device_name) }
+                                    " · " (row.day)
+                                }
+                                span style="color:var(--text-muted);" { (row.event_count) " events" }
                             }
-                            span style="color:var(--text-dim)" { (row.event_count) " events" }
+                            div class="cov-bar" role="img" aria-label="Coverage breakdown bar" {
+                                @if row.observed_secs > 0 {
+                                    div class="seg-obs" style=(format!("width:{p_obs:.2}%")) title=(format!("Observed {}", format_duration(row.observed_secs * 1000))) {}
+                                }
+                                @if row.asleep_secs > 0 {
+                                    div class="seg-asleep" style=(format!("width:{p_asl:.2}%")) title=(format!("{} {}", if row.device_kind == "phone" { "Standby" } else { "Asleep/Off" }, format_duration(row.asleep_secs * 1000))) {}
+                                }
+                                @if row.paused_secs > 0 {
+                                    div class="seg-paused" style=(format!("width:{p_pau:.2}%")) title=(format!("Paused {}", format_duration(row.paused_secs * 1000))) {}
+                                }
+                                @if row.agent_stopped_secs > 0 {
+                                    div class="seg-stopped" style=(format!("width:{p_stp:.2}%")) title=(format!("Stopped {}", format_duration(row.agent_stopped_secs * 1000))) {}
+                                }
+                                @if row.missing_secs > 0 {
+                                    div class="seg-missing" style=(format!("width:{p_mis:.2}%")) title=(format!("Missing {}", format_duration(row.missing_secs * 1000))) {}
+                                }
+                            }
+                            div class="cov-meta" {
+                                "observed " (format_duration(row.observed_secs * 1000))
+                                " · " (asleep_label) (format_duration(row.asleep_secs * 1000))
+                                @if row.paused_secs > 0 { " · paused " (format_duration(row.paused_secs * 1000)) }
+                                @if row.agent_stopped_secs > 0 { " · stopped " (format_duration(row.agent_stopped_secs * 1000)) }
+                                @if row.missing_secs > 0 {
+                                    " · " span style="color:var(--coral)" { "missing " (format_duration(row.missing_secs * 1000)) }
+                                } @else {
+                                    " · missing 0s"
+                                }
+                            }
                         }
-                        div class="cov-bar" role="img" aria-label="Coverage breakdown bar" {
-                            @if row.observed_secs > 0 {
-                                div class="seg-obs" style=(format!("width:{p_obs:.2}%")) title=(format!("Observed {}", format_duration(row.observed_secs * 1000))) {}
-                            }
-                            @if row.asleep_secs > 0 {
-                                div class="seg-asleep" style=(format!("width:{p_asl:.2}%")) title=(format!("{} {}", if row.device_kind == "phone" { "Standby" } else { "Asleep/Off" }, format_duration(row.asleep_secs * 1000))) {}
-                            }
-                            @if row.paused_secs > 0 {
-                                div class="seg-paused" style=(format!("width:{p_pau:.2}%")) title=(format!("Paused {}", format_duration(row.paused_secs * 1000))) {}
-                            }
-                            @if row.agent_stopped_secs > 0 {
-                                div class="seg-stopped" style=(format!("width:{p_stp:.2}%")) title=(format!("Stopped {}", format_duration(row.agent_stopped_secs * 1000))) {}
-                            }
-                            @if row.missing_secs > 0 {
-                                div class="seg-missing" style=(format!("width:{p_mis:.2}%")) title=(format!("Missing {}", format_duration(row.missing_secs * 1000))) {}
-                            }
-                        }
-                        div class="cov-meta" {
-                            "observed " (format_duration(row.observed_secs * 1000))
-                            " · " (asleep_label) (format_duration(row.asleep_secs * 1000))
-                            @if row.paused_secs > 0 {
-                                " · paused " (format_duration(row.paused_secs * 1000))
-                            }
-                            @if row.agent_stopped_secs > 0 {
-                                " · stopped " (format_duration(row.agent_stopped_secs * 1000))
-                            }
-                            @if row.missing_secs > 0 {
-                                " · " span style="color:var(--err)" { "missing " (format_duration(row.missing_secs * 1000)) }
-                            } @else {
-                                " · missing 0s"
-                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_music_summary(
+    insights: &DayInsights,
+    summary: &MusicSummary,
+    connectors: &[ConnectorView],
+) -> Markup {
+    let lb = connectors.iter().find(|c| c.connector == "listenbrainz");
+    if summary.total_listens == 0 && lb.is_none() {
+        return html! {
+            article class="card kpi-card" {
+                div class="kpi-top" {
+                    span { "Music (ListenBrainz)" }
+                    span class="pill" { "Off" }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { "0" }
+                }
+                div class="kpi-sub" { "No ListenBrainz listens imported yet" }
+            }
+        };
+    }
+
+    html! {
+        article class="card kpi-card" {
+            div class="kpi-top" {
+                span { "Music (ListenBrainz)" }
+                @if let Some(c) = lb {
+                    @if c.last_error.is_some() {
+                        span class="pill pill-amber" { "Error" }
+                    } @else if c.backfill_done {
+                        span class="pill pill-lavender" { "Synced" }
+                    } @else {
+                        span class="pill pill-sky" { "Backfilling" }
+                    }
+                }
+            }
+            div class="kpi-mid" {
+                div class="kpi-value" {
+                    @if insights.music_listens_day > 0 { (insights.music_listens_day) } @else { (summary.total_listens) }
+                }
+                @if insights.music_listens_day > 0 && insights.is_today {
+                    span style="font-size:0.78rem;color:var(--text-muted);" { "total " (summary.total_listens) }
+                }
+            }
+            div class="kpi-sub" {
+                (summary.listens_last_24h) " last 24h · "
+                a href="/?tab=timeline&source=listenbrainz" { "Show music timeline" }
+                @if let Some((track, artist)) = insights.music_recent_tracks.first() {
+                    div style="margin-top:0.2rem;color:var(--text-dim);" {
+                        "Latest: " (track) " — " (artist)
+                    }
+                }
+                @if !summary.top_artists.is_empty() {
+                    div style="margin-top:0.2rem;color:var(--text-muted);" {
+                        "Top: "
+                        @for (idx, a) in summary.top_artists.iter().take(3).enumerate() {
+                            @if idx > 0 { ", " }
+                            (a.artist_name) " (" (a.listen_count) ")"
                         }
                     }
                 }
@@ -748,19 +1432,19 @@ fn render_gap_card(
         ),
         GapKind::Paused => (
             "gap-card",
-            "pill pill-warn",
+            "pill pill-sky",
             format!("{device_name} collection paused ({dur})"),
             "paused",
         ),
         GapKind::AgentStopped => (
             "gap-card",
-            "pill pill-warn",
+            "pill pill-amber",
             format!("{device_name} collector stopped ({dur})"),
             "stopped",
         ),
         GapKind::Unexplained => (
             "gap-card gap-unexplained",
-            "pill pill-err",
+            "pill pill-coral",
             format!("Unexplained gap on {device_name} ({dur})"),
             "unexplained gap",
         ),
@@ -775,55 +1459,6 @@ fn render_gap_card(
                 }
                 div class="event-right" {
                     (start_str) " → " (end_str)
-                }
-            }
-        }
-    }
-}
-
-fn render_music_summary(summary: &MusicSummary, connectors: &[ConnectorView]) -> Markup {
-    let lb = connectors.iter().find(|c| c.connector == "listenbrainz");
-    if summary.total_listens == 0 && lb.is_none() {
-        return html! {
-            article class="card kpi-card" {
-                div class="kpi-label" {
-                    span { "Music (ListenBrainz)" }
-                    span class="pill" { "Off" }
-                }
-                div class="kpi-value" { "0" }
-                div class="kpi-sub" { "No ListenBrainz listens imported yet" }
-            }
-        };
-    }
-
-    html! {
-        article class="card kpi-card" {
-            div class="kpi-label" {
-                span {
-                    "Music (ListenBrainz)"
-                }
-                @if let Some(c) = lb {
-                    @if c.last_error.is_some() {
-                        span class="pill pill-warn" { "Error" }
-                    } @else if c.backfill_done {
-                        span class="pill pill-violet" { "Synced" }
-                    } @else {
-                        span class="pill pill-cyan" { "Backfilling" }
-                    }
-                }
-            }
-            div class="kpi-value" { (summary.total_listens) }
-            div class="kpi-sub" {
-                (summary.listens_last_24h) " last 24h · "
-                a href="/?source=listenbrainz" { "Show music timeline" }
-                @if !summary.top_artists.is_empty() {
-                    div style="margin-top:0.2rem;color:var(--text-muted);" {
-                        "Top: "
-                        @for (idx, a) in summary.top_artists.iter().take(3).enumerate() {
-                            @if idx > 0 { ", " }
-                            (a.artist_name) " (" (a.listen_count) ")"
-                        }
-                    }
                 }
             }
         }
@@ -849,10 +1484,10 @@ fn render_event_card(merged: &MergedEvent) -> Markup {
                         span class="pill" { (dev_name) }
                     }
                     @if merged.segment_count > 1 {
-                        span class="pill pill-cyan" { (merged.segment_count) " merged" }
+                        span class="pill pill-sky" { (merged.segment_count) " merged" }
                     }
                     @if has_skew {
-                        span class="pill pill-warn" { "future_timestamp" }
+                        span class="pill pill-amber" { "future_timestamp" }
                     }
                 }
                 div class="event-right" {
@@ -872,15 +1507,9 @@ fn render_event_card(merged: &MergedEvent) -> Markup {
                 div class="event-sub" {
                     "source=" (ev.source)
                     " · id=" (ev.id)
-                    @if let Some(seq) = ev.seq {
-                        " · seq=" (seq)
-                    }
-                    @if let Some(epoch) = &ev.epoch {
-                        " · epoch=" (epoch)
-                    }
-                    @if let Some(val) = ev.value {
-                        " · value=" (val)
-                    }
+                    @if let Some(seq) = ev.seq { " · seq=" (seq) }
+                    @if let Some(epoch) = &ev.epoch { " · epoch=" (epoch) }
+                    @if let Some(val) = ev.value { " · value=" (val) }
                 }
                 @if ev.metadata != Value::Object(Default::default()) {
                     pre class="json" { (meta_pretty) }
@@ -899,7 +1528,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 (Some(t), Some(a)) => format!("{t} — {a}"),
                 _ => "Music listen".to_owned(),
             };
-            (label, "pill pill-violet", false)
+            (label, "pill pill-lavender", false)
         }
         "screen_session" => {
             let app = ev.metadata.get("app").and_then(Value::as_str);
@@ -911,7 +1540,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 (None, Some(p)) => p.to_owned(),
                 _ => "Phone session".to_owned(),
             };
-            (label, "pill pill-cyan", false)
+            (label, "pill pill-lavender", false)
         }
         "app_focus" => {
             let app = ev
@@ -920,7 +1549,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .and_then(Value::as_str)
                 .unwrap_or("Laptop focus");
             let cat = queries::classify_laptop_app(app);
-            (format!("{app} [{cat}]"), "pill pill-ok", false)
+            (format!("{app} [{cat}]"), "pill pill-teal", false)
         }
         "steps" => {
             let count = ev.value.unwrap_or(0.0).round() as i64;
@@ -929,7 +1558,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .get("origin_package")
                 .and_then(Value::as_str)
                 .unwrap_or("health.connect");
-            (format!("+{count} steps ({origin})"), "pill pill-cyan", false)
+            (format!("{count} steps ({origin})"), "pill pill-sky", false)
         }
         "notification_summary" => {
             let pkg = ev
@@ -943,14 +1572,14 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .get("count")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| ev.value.unwrap_or(0.0).round() as u64);
-            (format!("{count} notification(s) · {pkg}"), "pill pill-violet", true)
+            (format!("{count} notification(s) · {pkg}"), "pill pill-lavender", true)
         }
         "battery_sample" => {
             let pct = ev
                 .metadata
                 .get("battery_pct")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| ev.value.unwrap_or(0.0).round() as u64);
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| ev.value.unwrap_or(0.0).round() as i64);
             let chg = ev
                 .metadata
                 .get("is_charging")
@@ -961,35 +1590,12 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .get("charge_source")
                 .and_then(Value::as_str)
                 .unwrap_or("battery");
-            let label = if chg {
-                format!("Phone battery {pct}% (charging via {src})")
-            } else {
-                format!("Phone battery {pct}% (discharging)")
-            };
-            (label, "pill", true)
-        }
-        "screen_state" => {
-            let state = ev
-                .metadata
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("screen_state");
-            (format!("Screen: {state}"), "pill", true)
-        }
-        "usage_checkpoint" => {
-            let trig = ev
-                .metadata
-                .get("trigger")
-                .and_then(Value::as_str)
-                .unwrap_or("sync");
-            let sessions = ev
-                .metadata
-                .get("sessions_emitted")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
             (
-                format!("Usage checkpoint ({trig}, {sessions} sessions)"),
-                "pill",
+                format!(
+                    "Phone battery {pct}%{}",
+                    if chg { format!(" (charging · {src})") } else { String::new() }
+                ),
+                "pill pill-teal",
                 true,
             )
         }
@@ -999,32 +1605,38 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .get("state")
                 .and_then(Value::as_str)
                 .unwrap_or("lifecycle");
-            (format!("Device: {state}"), "pill pill-warn", true)
+            (format!("Lifecycle: {state}"), "pill", true)
         }
+        "screen_state" => {
+            let state = ev
+                .metadata
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("screen");
+            (format!("Screen {state}"), "pill", true)
+        }
+        "usage_checkpoint" => ("Usage checkpoint".to_owned(), "pill", true),
         "system_sample" => {
             let cpu = ev.metadata.get("cpu_pct").and_then(Value::as_f64);
-            let ram = ev.metadata.get("ram_used_mb").and_then(Value::as_u64);
-            let net_rx = ev.metadata.get("net_rx_kb_s").and_then(Value::as_f64);
-            let net_tx = ev.metadata.get("net_tx_kb_s").and_then(Value::as_f64);
-            let bat = ev.metadata.get("battery_pct").and_then(Value::as_u64);
+            let temp = ev.metadata.get("temp_c").and_then(Value::as_f64);
             let slow = ev
                 .metadata
                 .get("slowdown")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut summary = match (cpu, ram) {
-                (Some(c), Some(r)) => format!("System · CPU {c:.0}% · RAM {:.1} GB", r as f64 / 1024.0),
+            let mut summary = match (cpu, temp) {
+                (Some(c), Some(t)) => format!("System sample · CPU {c:.1}% · {t:.0}°C"),
+                (Some(c), None) => format!("System sample · CPU {c:.1}%"),
                 _ => "System sample".to_owned(),
             };
-            if let (Some(rx), Some(tx)) = (net_rx, net_tx)
-                && (rx >= 1.0 || tx >= 1.0)
+            if let (Some(rx), Some(tx)) = (
+                ev.metadata.get("net_rx_kb_s").and_then(Value::as_f64),
+                ev.metadata.get("net_tx_kb_s").and_then(Value::as_f64),
+            ) && (rx >= 1.0 || tx >= 1.0)
             {
                 summary.push_str(&format!(" · Net ↓{rx:.0} ↑{tx:.0} KB/s"));
             }
-            if let Some(b) = bat {
-                summary.push_str(&format!(" · {b}%"));
-            }
-            let pill = if slow { "pill pill-warn" } else { "pill" };
+            let pill = if slow { "pill pill-amber" } else { "pill" };
             (summary, pill, !slow)
         }
         _ => (format!("{} · {}", ev.source, ev.kind), "pill", false),
@@ -1162,21 +1774,17 @@ mod tests {
             app.clone().oneshot(req)
         };
 
-        // Cross-origin request must fail with 403 and NOT mutate DB.
         let r_evil = send(Some("https://evil.example"), None, Some("cross-site"))
             .await
             .unwrap();
         assert_eq!(r_evil.status(), StatusCode::FORBIDDEN);
 
-        // Missing Origin and Referer must fail with 403.
         let r_missing = send(None, None, None).await.unwrap();
         assert_eq!(r_missing.status(), StatusCode::FORBIDDEN);
 
-        // Null origin must fail with 403.
         let r_null = send(Some("null"), None, None).await.unwrap();
         assert_eq!(r_null.status(), StatusCode::FORBIDDEN);
 
-        // Same-origin tailnet POST succeeds with 303 redirect and updates DB.
         let r_ok = send(
             Some("http://100.75.204.81:8080"),
             Some("http://100.75.204.81:8080/"),

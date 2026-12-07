@@ -1,4 +1,6 @@
+mod analytics;
 mod api;
+mod charts;
 mod coverage;
 mod dashboard;
 mod db;
@@ -188,6 +190,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/v1/connectors", get(api::get_connectors))
         .route("/v1/doomscroll", get(api::get_doomscroll))
         .route("/v1/sleep", get(api::get_sleep))
+        .route("/v1/analytics", get(api::get_analytics))
         .with_state(pool)
 }
 

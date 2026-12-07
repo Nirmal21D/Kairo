@@ -38,10 +38,34 @@ function Stop-Gracefully {
             Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 500
         }
-        Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force
+        Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($w = 0; $w -lt 20; $w++) {
+            if (-not (Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        Start-Sleep -Milliseconds 400
     }
     elseif (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
+}
+
+function Set-NormalTaskPriority {
+    param([string]$TaskName)
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $existing) { return }
+    [xml]$xml = Export-ScheduledTask -TaskName $TaskName
+    $ns = $xml.DocumentElement.NamespaceURI
+    $settings = $xml.Task.Settings
+    $prio = $settings.SelectSingleNode("*[local-name()='Priority']")
+    if (-not $prio) {
+        $prio = $xml.CreateElement("Priority", $ns)
+        $settings.AppendChild($prio) | Out-Null
+    }
+    if ($prio.InnerText -ne "4") {
+        $prio.InnerText = "4"
+        Register-ScheduledTask -TaskName $TaskName -Xml $xml.OuterXml -Force | Out-Null
+        Write-Host "Updated $TaskName priority to Normal (4)."
     }
 }
 
@@ -75,6 +99,7 @@ try {
     foreach ($task in @("PersonalTelemetryHubServer", "PersonalTelemetryHubAgent")) {
         $existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
         if ($existing) {
+            Set-NormalTaskPriority -TaskName $task
             Write-Host "Starting scheduled task $task..."
             Start-ScheduledTask -TaskName $task
         } else {
