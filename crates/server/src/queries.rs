@@ -141,6 +141,7 @@ pub struct CoverageView {
     pub device_id: String,
     pub device_name: String,
     pub device_kind: String,
+    pub asleep_label: String,
     pub day: String,
     pub tz_offset_secs: i32,
     pub observed_secs: i64,
@@ -185,6 +186,35 @@ pub struct MusicSummary {
 pub struct ArtistCount {
     pub artist_name: String,
     pub listen_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StepsSummary {
+    pub steps_today: i64,
+    pub steps_last_7d: i64,
+    pub primary_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryBreakdown {
+    pub category: String,
+    pub duration_secs: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HubRichOverview {
+    pub laptop_categories: Vec<CategoryBreakdown>,
+    pub laptop_input_secs: i64,
+    pub laptop_battery_pct: Option<i64>,
+    pub laptop_on_ac: Option<bool>,
+    pub laptop_audio_playing: bool,
+    pub laptop_mic_in_use: bool,
+    pub laptop_net_rx_kb_s: Option<f64>,
+    pub laptop_net_tx_kb_s: Option<f64>,
+    pub laptop_disk_free_pct: Option<f64>,
+    pub phone_notifications_today: i64,
+    pub phone_battery_pct: Option<i64>,
+    pub phone_is_charging: Option<bool>,
 }
 
 /// Queries normalized events newest-first using optional time, source, and device filters.
@@ -266,7 +296,9 @@ pub async fn list_coverage(
         .clamp(1, MAX_COVERAGE_LIMIT);
 
     let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-        "SELECT c.device_id, d.name AS device_name, d.kind AS device_kind, c.day, c.tz_offset_secs,
+        "SELECT c.device_id, d.name AS device_name, d.kind AS device_kind,
+                CASE WHEN d.kind = 'phone' THEN 'standby' ELSE 'device asleep/off' END AS asleep_label,
+                c.day, c.tz_offset_secs,
                 c.observed_secs, c.asleep_secs, c.paused_secs, c.agent_stopped_secs, c.missing_secs,
                 c.event_count, c.updated_at_utc_ms
          FROM coverage c
@@ -366,9 +398,195 @@ pub async fn get_music_summary(pool: &SqlitePool) -> Result<MusicSummary, sqlx::
     })
 }
 
+/// Computes local-day and 7-day phone step totals from `kind = 'steps'` events.
+pub async fn get_steps_summary(pool: &SqlitePool) -> Result<StepsSummary, sqlx::Error> {
+    let now_ms = devices::now_utc_ms();
+    let since_7d_ms = now_ms.saturating_sub(7 * 86_400 * 1000);
+
+    let (steps_today,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(CAST(SUM(COALESCE(value, 0)) AS INTEGER), 0)
+         FROM events
+         WHERE kind = 'steps'
+           AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
+             = date((? / 1000) + tz_offset_secs, 'unixepoch');",
+    )
+    .bind(now_ms)
+    .fetch_one(pool)
+    .await?;
+
+    let (steps_last_7d,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(CAST(SUM(COALESCE(value, 0)) AS INTEGER), 0)
+         FROM events
+         WHERE kind = 'steps' AND start_utc_ms >= ?;",
+    )
+    .bind(since_7d_ms)
+    .fetch_one(pool)
+    .await?;
+
+    let origin_row: Option<(String,)> = sqlx::query_as(
+        "SELECT json_extract(metadata, '$.origin_package')
+         FROM events
+         WHERE kind = 'steps'
+           AND json_extract(metadata, '$.origin_package') IS NOT NULL
+         ORDER BY start_utc_ms DESC
+         LIMIT 1;",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(StepsSummary {
+        steps_today,
+        steps_last_7d,
+        primary_origin: origin_row.map(|r| r.0),
+    })
+}
+
+/// Classifies Windows executable names purely server-side (no agent changes or browser titles needed).
+pub fn classify_laptop_app(exe: &str) -> &'static str {
+    let lower = exe.trim().to_ascii_lowercase();
+    if lower == "(private)" {
+        return "Private";
+    }
+    match lower.as_str() {
+        "code.exe"
+        | "cursor.exe"
+        | "wezterm-gui.exe"
+        | "windowsterminal.exe"
+        | "wt.exe"
+        | "powershell.exe"
+        | "pwsh.exe"
+        | "cmd.exe"
+        | "idea64.exe"
+        | "pycharm64.exe"
+        | "studio64.exe"
+        | "androidstudio64.exe"
+        | "rustrover64.exe"
+        | "devenv.exe"
+        | "cargo.exe" => "Dev",
+        "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "zen.exe" | "vivaldi.exe"
+        | "opera.exe" => "Browser",
+        "discord.exe"
+        | "slack.exe"
+        | "teams.exe"
+        | "ms-teams.exe"
+        | "whatsapp.exe"
+        | "telegram.exe"
+        | "thunderbird.exe" => "Comms",
+        "spotify.exe" | "vlc.exe" | "mpv.exe" | "steam.exe" | "steamwebhelper.exe" => "Media",
+        _ => "Other",
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct LaptopFocusRow {
+    start_utc_ms: i64,
+    end_utc_ms: i64,
+    metadata: String,
+}
+
+/// Aggregates today's laptop app categories + latest laptop/phone power, audio, and ping metrics.
+pub async fn get_hub_rich_overview(pool: &SqlitePool) -> Result<HubRichOverview, sqlx::Error> {
+    let now_ms = devices::now_utc_ms();
+
+    let focus_rows = sqlx::query_as::<_, LaptopFocusRow>(
+        "SELECT start_utc_ms, end_utc_ms, metadata
+         FROM events
+         WHERE kind = 'app_focus'
+           AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
+             = date((? / 1000) + tz_offset_secs, 'unixepoch');",
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let mut cat_ms: HashMap<&'static str, i64> = HashMap::new();
+    let mut input_secs_total = 0i64;
+    for r in focus_rows {
+        let dur = (r.end_utc_ms - r.start_utc_ms).max(0);
+        if let Ok(meta) = serde_json::from_str::<Value>(&r.metadata) {
+            let app = meta.get("app").and_then(Value::as_str).unwrap_or("");
+            *cat_ms.entry(classify_laptop_app(app)).or_insert(0) += dur;
+            if let Some(inp) = meta.get("input_active_secs").and_then(Value::as_i64) {
+                input_secs_total += inp;
+            }
+        }
+    }
+
+    let mut laptop_categories: Vec<CategoryBreakdown> = cat_ms
+        .into_iter()
+        .filter(|(_, ms)| *ms >= 1000)
+        .map(|(cat, ms)| CategoryBreakdown {
+            category: cat.to_owned(),
+            duration_secs: ms / 1000,
+        })
+        .collect();
+    laptop_categories.sort_by(|a, b| b.duration_secs.cmp(&a.duration_secs));
+
+    let latest_sys: Option<(String,)> = sqlx::query_as(
+        "SELECT metadata FROM events WHERE kind = 'system_sample' ORDER BY start_utc_ms DESC LIMIT 1;",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let sys_meta = latest_sys.and_then(|(s,)| serde_json::from_str::<Value>(&s).ok());
+
+    let (phone_notifications_today,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(CAST(SUM(COALESCE(value, 0)) AS INTEGER), 0)
+         FROM events
+         WHERE kind = 'notification_summary'
+           AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
+             = date((? / 1000) + tz_offset_secs, 'unixepoch');",
+    )
+    .bind(now_ms)
+    .fetch_one(pool)
+    .await?;
+
+    let latest_phone_bat: Option<(String,)> = sqlx::query_as(
+        "SELECT metadata FROM events WHERE kind = 'battery_sample' ORDER BY start_utc_ms DESC LIMIT 1;",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let phone_bat_meta = latest_phone_bat.and_then(|(s,)| serde_json::from_str::<Value>(&s).ok());
+
+    Ok(HubRichOverview {
+        laptop_categories,
+        laptop_input_secs: input_secs_total,
+        laptop_battery_pct: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("battery_pct").and_then(Value::as_i64)),
+        laptop_on_ac: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("on_ac_power").and_then(Value::as_bool)),
+        laptop_audio_playing: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("audio_playing").and_then(Value::as_bool))
+            .unwrap_or(false),
+        laptop_mic_in_use: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("mic_in_use").and_then(Value::as_bool))
+            .unwrap_or(false),
+        laptop_net_rx_kb_s: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("net_rx_kb_s").and_then(Value::as_f64)),
+        laptop_net_tx_kb_s: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("net_tx_kb_s").and_then(Value::as_f64)),
+        laptop_disk_free_pct: sys_meta
+            .as_ref()
+            .and_then(|v| v.get("disk_free_pct").and_then(Value::as_f64)),
+        phone_notifications_today,
+        phone_battery_pct: phone_bat_meta
+            .as_ref()
+            .and_then(|v| v.get("battery_pct").and_then(Value::as_i64)),
+        phone_is_charging: phone_bat_meta
+            .as_ref()
+            .and_then(|v| v.get("is_charging").and_then(Value::as_bool)),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapKind {
     DeviceAsleepOrOff,
+    PhoneStandby,
     Paused,
     AgentStopped,
     Unexplained,
@@ -465,6 +683,7 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
                 };
                 if gap_ms > gap_threshold {
                     let kind = classify_timeline_gap(
+                        item.event.source == "phone",
                         state.as_deref(),
                         reason.as_deref(),
                         tracker.newer_state.as_deref(),
@@ -505,12 +724,18 @@ pub fn build_timeline_items(events: &[EventView]) -> Vec<TimelineItem> {
 }
 
 fn classify_timeline_gap(
+    is_phone: bool,
     older_state: Option<&str>,
     older_reason: Option<&str>,
     newer_state: Option<&str>,
     newer_reason: Option<&str>,
 ) -> GapKind {
-    if matches!(older_state, Some("suspend" | "shutdown" | "screen_off"))
+    if is_phone
+        && (matches!(older_state, Some("screen_off" | "shutdown" | "suspend"))
+            || matches!(newer_state, Some("screen_on" | "unlocked" | "boot" | "resume")))
+    {
+        GapKind::PhoneStandby
+    } else if matches!(older_state, Some("suspend" | "shutdown" | "screen_off"))
         || matches!(newer_state, Some("resume" | "boot" | "screen_on" | "unlocked"))
     {
         GapKind::DeviceAsleepOrOff
@@ -701,5 +926,16 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn classifies_laptop_exes_cleanly() {
+        assert_eq!(classify_laptop_app("Code.exe"), "Dev");
+        assert_eq!(classify_laptop_app("wezterm-gui.exe"), "Dev");
+        assert_eq!(classify_laptop_app("brave.exe"), "Browser");
+        assert_eq!(classify_laptop_app("Discord.exe"), "Comms");
+        assert_eq!(classify_laptop_app("spotify.exe"), "Media");
+        assert_eq!(classify_laptop_app("(private)"), "Private");
+        assert_eq!(classify_laptop_app("explorer.exe"), "Other");
     }
 }

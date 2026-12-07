@@ -42,7 +42,7 @@ pub struct TopProcess {
 }
 
 /// Snapshot of system metrics & agent self-overhead captured on a sampling tick.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SystemSnapshot {
     pub cpu_pct: f64,
     pub ram_used_mb: f64,
@@ -53,6 +53,13 @@ pub struct SystemSnapshot {
     pub top_processes: Vec<TopProcess>,
     pub agent_cpu_pct: f64,
     pub agent_ram_mb: f64,
+    pub net_rx_kb_s: f64,
+    pub net_tx_kb_s: f64,
+    pub disk_free_pct: Option<f64>,
+    pub battery_pct: Option<u8>,
+    pub on_ac_power: Option<bool>,
+    pub audio_playing: bool,
+    pub mic_in_use: bool,
 }
 
 /// How ignored applications should be handled by the collector.
@@ -78,6 +85,10 @@ pub struct SamplerConfig {
     pub low_freq_proc_every_n: u32,
     pub ignored_apps: Vec<String>,
     pub ignore_mode: IgnoreMode,
+    /// Audio playback idle suppression is opt-in (off by default) so background music doesn't hide real idle gaps.
+    pub suppress_idle_on_audio: bool,
+    /// Maximum idle milliseconds allowed while opted-in audio playback suppresses idle (30m cap).
+    pub max_audio_idle_ms: u64,
 }
 
 impl Default for SamplerConfig {
@@ -94,6 +105,8 @@ impl Default for SamplerConfig {
             low_freq_proc_every_n: 20, // ~5 minutes at 15s cadence
             ignored_apps: Vec::new(),
             ignore_mode: IgnoreMode::Private,
+            suppress_idle_on_audio: false,
+            max_audio_idle_ms: 1_800_000,
         }
     }
 }
@@ -160,6 +173,9 @@ struct OpenSession {
     app: String,
     start_utc_ms: i64,
     tz_offset_secs: i32,
+    input_active_ms: i64,
+    audio_active: bool,
+    mic_active: bool,
 }
 
 /// Deterministic state machine for Option A sampling:
@@ -423,12 +439,22 @@ impl ActivityTracker {
             .as_deref()
             .and_then(|name| filter_app_name(name, &self.cfg.ignored_apps, self.cfg.ignore_mode));
 
-        // 2. Handle workstation lock, display-off, or idle threshold before updating active sessions.
+        // 2. Handle workstation lock, display-off, or idle threshold.
+        //    - Active mic (`mic_in_use`) keeps a call session alive;
+        //    - `audio_playing` suppresses idle ONLY when opted in and bounded by `max_audio_idle_ms`.
+        let audio_guards_idle = self.cfg.suppress_idle_on_audio
+            && input.metrics.audio_playing
+            && input.idle_ms < self.cfg.max_audio_idle_ms;
+        let is_media_or_call_active = audio_guards_idle || input.metrics.mic_in_use;
+        let idle_beyond_threshold =
+            input.idle_ms >= self.cfg.idle_threshold_ms && !is_media_or_call_active;
+        let input_this_tick = input.idle_ms < u64::try_from(input.mono_elapsed_ms.max(2_500)).unwrap_or(2_500);
+
         if input.is_locked {
             if let Some(sess) = self.open_session.take() {
                 out.push(build_app_focus(&sess, input.now_wall_ms, "lock"));
             }
-        } else if self.display_off || input.idle_ms >= self.cfg.idle_threshold_ms {
+        } else if self.display_off || idle_beyond_threshold {
             if let Some(sess) = self.open_session.take() {
                 let close_at = self.last_wall_ms.unwrap_or(input.now_wall_ms).max(sess.start_utc_ms);
                 out.push(build_app_focus(&sess, close_at, "idle"));
@@ -437,12 +463,20 @@ impl ActivityTracker {
             // Active, unlocked user session.
             match (self.open_session.as_mut(), effective_app.as_deref()) {
                 (Some(sess), Some(app)) if sess.app == app => {
+                    if input_this_tick {
+                        sess.input_active_ms += input.mono_elapsed_ms.clamp(0, 15_000);
+                    }
+                    sess.audio_active |= input.metrics.audio_playing;
+                    sess.mic_active |= input.metrics.mic_in_use;
                     if input.now_wall_ms.saturating_sub(sess.start_utc_ms)
                         >= self.cfg.flush_interval_ms
                     {
                         out.push(build_app_focus(sess, input.now_wall_ms, "flush"));
                         sess.start_utc_ms = input.now_wall_ms;
                         sess.tz_offset_secs = input.tz_offset_secs;
+                        sess.input_active_ms = 0;
+                        sess.audio_active = input.metrics.audio_playing;
+                        sess.mic_active = input.metrics.mic_in_use;
                     }
                 }
                 (Some(_), Some(new_app)) => {
@@ -453,6 +487,13 @@ impl ActivityTracker {
                         app: new_app.to_owned(),
                         start_utc_ms: input.now_wall_ms,
                         tz_offset_secs: input.tz_offset_secs,
+                        input_active_ms: if input_this_tick {
+                            input.mono_elapsed_ms.clamp(0, 15_000)
+                        } else {
+                            0
+                        },
+                        audio_active: input.metrics.audio_playing,
+                        mic_active: input.metrics.mic_in_use,
                     });
                 }
                 (Some(_), None) => {
@@ -465,6 +506,13 @@ impl ActivityTracker {
                         app: new_app.to_owned(),
                         start_utc_ms: input.now_wall_ms,
                         tz_offset_secs: input.tz_offset_secs,
+                        input_active_ms: if input_this_tick {
+                            input.mono_elapsed_ms.clamp(0, 15_000)
+                        } else {
+                            0
+                        },
+                        audio_active: input.metrics.audio_playing,
+                        mic_active: input.metrics.mic_in_use,
                     });
                 }
                 (None, None) => {}
@@ -592,6 +640,16 @@ fn build_app_focus(sess: &OpenSession, end_utc_ms: i64, closed_reason: &str) -> 
     metadata.insert("closed_reason".to_owned(), json!(closed_reason));
     metadata.insert("merged".to_owned(), json!(true));
     metadata.insert("idle".to_owned(), json!(false));
+    metadata.insert(
+        "input_active_secs".to_owned(),
+        json!((sess.input_active_ms + 500) / 1000),
+    );
+    if sess.audio_active {
+        metadata.insert("audio_active".to_owned(), json!(true));
+    }
+    if sess.mic_active {
+        metadata.insert("mic_active".to_owned(), json!(true));
+    }
 
     PendingEvent {
         source: "laptop".to_owned(),
@@ -666,6 +724,23 @@ fn build_system_sample(
     metadata.insert("slowdown".to_owned(), json!(slowdown));
     metadata.insert("agent_cpu_pct".to_owned(), json!(round2(metrics.agent_cpu_pct)));
     metadata.insert("agent_ram_mb".to_owned(), json!(round2(metrics.agent_ram_mb)));
+    metadata.insert("net_rx_kb_s".to_owned(), json!(round2(metrics.net_rx_kb_s)));
+    metadata.insert("net_tx_kb_s".to_owned(), json!(round2(metrics.net_tx_kb_s)));
+    if let Some(df) = metrics.disk_free_pct {
+        metadata.insert("disk_free_pct".to_owned(), json!(round2(df)));
+    }
+    if let Some(pct) = metrics.battery_pct {
+        metadata.insert("battery_pct".to_owned(), json!(pct));
+    }
+    if let Some(ac) = metrics.on_ac_power {
+        metadata.insert("on_ac_power".to_owned(), json!(ac));
+    }
+    if metrics.audio_playing {
+        metadata.insert("audio_playing".to_owned(), json!(true));
+    }
+    if metrics.mic_in_use {
+        metadata.insert("mic_in_use".to_owned(), json!(true));
+    }
 
     let top_procs = procs_override.unwrap_or(&metrics.top_processes);
     if include_procs && !top_procs.is_empty() {
@@ -758,6 +833,7 @@ mod tests {
             }],
             agent_cpu_pct: 0.12,
             agent_ram_mb: 18.5,
+            ..Default::default()
         }
     }
 
@@ -1278,5 +1354,124 @@ mod tests {
         let end = tracker.flush_shutdown(620_000, 19800);
         assert_eq!(end.len(), 1); // Only agent_stop; KeePassXC.exe was omitted!
         assert_eq!(end[0].metadata["state"], "agent_stop");
+    }
+
+    #[test]
+    fn audio_idle_suppression_is_opt_in_and_capped_while_mic_guards_call() {
+        // Default config: `audio_playing` alone does NOT suppress idle (only `mic_in_use` does).
+        let mut default_tracker = ActivityTracker::new(SamplerConfig::default());
+        let mut audio_only = base_metrics(20.0);
+        audio_only.audio_playing = true;
+        audio_only.mic_in_use = false;
+
+        let _ = default_tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("spotify.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: audio_only.clone(),
+        });
+        let closed_default = default_tracker.on_tick(TickInput {
+            now_wall_ms: 20_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("spotify.exe".to_owned()),
+            idle_ms: 150_000,
+            is_locked: false,
+            metrics: audio_only.clone(),
+        });
+        assert!(closed_default.iter().any(|e| {
+            e.kind == "app_focus" && e.metadata["closed_reason"] == "idle"
+        }));
+
+        // Opted-in audio idle suppression (`suppress_idle_on_audio = true`) holds up to max_audio_idle_ms,
+        // then still closes once the cap is exceeded.
+        let mut opt_in_tracker = ActivityTracker::new(SamplerConfig {
+            suppress_idle_on_audio: true,
+            max_audio_idle_ms: 1_800_000, // 30m cap
+            ..SamplerConfig::default()
+        });
+        let mut active_media = base_metrics(22.0);
+        active_media.net_rx_kb_s = 128.4;
+        active_media.net_tx_kb_s = 14.2;
+        active_media.disk_free_pct = Some(38.5);
+        active_media.battery_pct = Some(86);
+        active_media.on_ac_power = Some(true);
+        active_media.audio_playing = true;
+        active_media.mic_in_use = false;
+
+        // Tick 1: user active in brave.exe with input
+        let ev1 = opt_in_tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: active_media.clone(),
+        });
+        let samp = ev1.iter().find(|e| e.kind == "system_sample").unwrap();
+        assert!(samp.into_ingest_event(1).validate().is_ok());
+        assert_eq!(samp.metadata["net_rx_kb_s"], 128.4);
+        assert_eq!(samp.metadata["battery_pct"], 86);
+        assert_eq!(samp.metadata["on_ac_power"], true);
+        assert_eq!(samp.metadata["audio_playing"], true);
+        assert!(samp.metadata.get("mic_in_use").is_none());
+        assert_eq!(samp.metadata["disk_free_pct"], 38.5);
+
+        // Tick 2: idle_ms exceeds 120s threshold, BUT audio_playing is opted in & < 30m cap -> stays open!
+        let ev2 = opt_in_tracker.on_tick(TickInput {
+            now_wall_ms: 20_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 150_000,
+            is_locked: false,
+            metrics: active_media.clone(),
+        });
+        assert!(!ev2.iter().any(|e| e.kind == "app_focus"));
+
+        // Tick 3: idle_ms exceeds 30m cap -> closes cleanly even while audio_playing stays true.
+        let ev3 = opt_in_tracker.on_tick(TickInput {
+            now_wall_ms: 30_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("brave.exe".to_owned()),
+            idle_ms: 1_800_000,
+            is_locked: false,
+            metrics: active_media,
+        });
+        let focus = ev3.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert!(focus.into_ingest_event(2).validate().is_ok());
+        assert_eq!(focus.metadata["closed_reason"], "idle");
+        assert_eq!(focus.metadata["audio_active"], true);
+        assert!(focus.metadata.get("mic_active").is_none());
+        assert_eq!(focus.metadata["input_active_secs"], 5);
+
+        // Active mic continues protecting calls under default config.
+        let mut mic_tracker = ActivityTracker::new(SamplerConfig::default());
+        let mut mic_metrics = base_metrics(15.0);
+        mic_metrics.mic_in_use = true;
+        let _ = mic_tracker.on_tick(TickInput {
+            now_wall_ms: 10_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("zoom.exe".to_owned()),
+            idle_ms: 0,
+            is_locked: false,
+            metrics: mic_metrics.clone(),
+        });
+        let blocked_idle = mic_tracker.on_tick(TickInput {
+            now_wall_ms: 20_000,
+            tz_offset_secs: 19800,
+            mono_elapsed_ms: 5_000,
+            active_app: Some("zoom.exe".to_owned()),
+            idle_ms: 200_000,
+            is_locked: false,
+            metrics: mic_metrics,
+        });
+        assert!(!blocked_idle.iter().any(|e| e.kind == "app_focus"));
     }
 }

@@ -5,6 +5,7 @@ import com.personaltelemetry.collector.data.QueueDatabase
 import com.personaltelemetry.collector.data.SettingsStore
 import com.personaltelemetry.collector.network.IngestClient
 import com.personaltelemetry.collector.sync.IngestSyncWorker
+import com.personaltelemetry.collector.sync.UsageCollectWorker
 
 class TelemetryApp : Application() {
     lateinit var queueDb: QueueDatabase
@@ -18,6 +19,8 @@ class TelemetryApp : Application() {
         super.onCreate()
         queueDb = QueueDatabase.build(this)
         settings = SettingsStore(this)
+        settings.markConfiguredIfReady()
+        UsageCollectWorker.schedulePeriodic(this)
         IngestSyncWorker.schedulePeriodic(this)
     }
 }

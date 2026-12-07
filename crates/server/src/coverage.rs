@@ -70,6 +70,14 @@ impl CoverageCategory {
             Self::Missing => "missing",
         }
     }
+
+    pub fn label_for_device(self, device_kind: &str) -> &'static str {
+        if device_kind == "phone" && self == Self::DeviceAsleepOrOff {
+            "standby"
+        } else {
+            self.label()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +424,23 @@ async fn explain_device_coverage(
 
                 match state.as_deref() {
                     Some("suspend") | Some("shutdown") => {
+                        if let Some((prev, prev_label)) = last_sample.take()
+                            && ev.start_utc_ms > prev
+                            && (ev.start_utc_ms - prev) <= SAMPLE_INTERVAL_MS
+                        {
+                            observed_raw.push(LabeledInterval {
+                                start_ms: prev,
+                                end_ms: ev.start_utc_ms,
+                                start_label: prev_label,
+                                end_label: label.clone(),
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                prev,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
                         match open_off {
                             None => {
                                 open_off = Some(OpenOff {
@@ -428,9 +453,25 @@ async fn explain_device_coverage(
                                 off.kind = OffKind::DeviceOff;
                             }
                         }
-                        last_sample = None;
                     }
                     Some("agent_stop") => {
+                        if let Some((prev, prev_label)) = last_sample.take()
+                            && ev.start_utc_ms > prev
+                            && (ev.start_utc_ms - prev) <= SAMPLE_INTERVAL_MS
+                        {
+                            observed_raw.push(LabeledInterval {
+                                start_ms: prev,
+                                end_ms: ev.start_utc_ms,
+                                start_label: prev_label,
+                                end_label: label.clone(),
+                            });
+                            add_spanned_dates(
+                                &mut day_tz,
+                                prev,
+                                ev.start_utc_ms,
+                                ev.tz_offset_secs,
+                            );
+                        }
                         if open_off.is_none() {
                             let kind = if reason.as_deref() == Some("paused") {
                                 OffKind::Paused
@@ -443,7 +484,6 @@ async fn explain_device_coverage(
                                 start_label: label,
                             });
                         }
-                        last_sample = None;
                     }
                     Some("resume") => {
                         if let Some(off) = open_off.take()
@@ -597,50 +637,14 @@ async fn explain_device_coverage(
             UNEXPLAINED_GAP_THRESHOLD_MS,
         );
 
-        let sum_ms = |cat: CoverageCategory| -> i64 {
-            segments
-                .iter()
-                .filter(|s| s.category == cat)
-                .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
-                .sum()
-        };
-
-        let observed_secs = (sum_ms(CoverageCategory::Observed) / 1000).min(span_secs);
-        let asleep_secs = (sum_ms(CoverageCategory::DeviceAsleepOrOff) / 1000)
-            .min(span_secs.saturating_sub(observed_secs));
-        let paused_secs = (sum_ms(CoverageCategory::Paused) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs),
-        );
-        let agent_stopped_secs = (sum_ms(CoverageCategory::AgentNotRunning) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs)
-                .saturating_sub(paused_secs),
-        );
-        let raw_missing_secs = span_secs
-            .saturating_sub(observed_secs)
-            .saturating_sub(asleep_secs)
-            .saturating_sub(paused_secs)
-            .saturating_sub(agent_stopped_secs);
-
-        let has_missing_seg = segments
-            .iter()
-            .any(|s| s.category == CoverageCategory::Missing);
-        let pending_ms = sum_ms(CoverageCategory::Pending);
-        let (pending_secs, missing_secs) = if pending_ms > 0 {
-            if !has_missing_seg {
-                (raw_missing_secs, 0)
-            } else {
-                let p = (pending_ms / 1000).min(raw_missing_secs);
-                (p, raw_missing_secs.saturating_sub(p))
-            }
-        } else if !has_missing_seg {
-            (0, 0)
-        } else {
-            (0, raw_missing_secs)
-        };
+        let (
+            observed_secs,
+            asleep_secs,
+            paused_secs,
+            agent_stopped_secs,
+            pending_secs,
+            missing_secs,
+        ) = summarize_segment_durations(span_secs, &segments);
 
         result.push(ExplainedDayCoverage {
             summary: ComputedDayCoverage {
@@ -668,7 +672,93 @@ async fn explain_device_coverage(
     Ok(result)
 }
 
+fn summarize_segment_durations(
+    span_secs: i64,
+    segments: &[ExplainedSegment],
+) -> (i64, i64, i64, i64, i64, i64) {
+    let sum_ms = |cat: CoverageCategory| -> i64 {
+        segments
+            .iter()
+            .filter(|s| s.category == cat)
+            .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
+            .sum()
+    };
+
+    let obs_ms = sum_ms(CoverageCategory::Observed);
+    let asl_ms = sum_ms(CoverageCategory::DeviceAsleepOrOff);
+    let pau_ms = sum_ms(CoverageCategory::Paused);
+    let stp_ms = sum_ms(CoverageCategory::AgentNotRunning);
+    let pen_ms = sum_ms(CoverageCategory::Pending);
+    let mis_ms = sum_ms(CoverageCategory::Missing);
+
+    let mut observed_secs = (obs_ms / 1000).min(span_secs);
+    let mut asleep_secs = (asl_ms / 1000).min(span_secs.saturating_sub(observed_secs));
+    let mut paused_secs = (pau_ms / 1000).min(
+        span_secs
+            .saturating_sub(observed_secs)
+            .saturating_sub(asleep_secs),
+    );
+    let mut agent_stopped_secs = (stp_ms / 1000).min(
+        span_secs
+            .saturating_sub(observed_secs)
+            .saturating_sub(asleep_secs)
+            .saturating_sub(paused_secs),
+    );
+
+    let remaining = span_secs
+        .saturating_sub(observed_secs)
+        .saturating_sub(asleep_secs)
+        .saturating_sub(paused_secs)
+        .saturating_sub(agent_stopped_secs);
+
+    let has_missing_seg = segments
+        .iter()
+        .any(|s| s.category == CoverageCategory::Missing);
+    let mut pending_secs = if pen_ms > 0 {
+        if !has_missing_seg {
+            remaining
+        } else {
+            (pen_ms / 1000).min(remaining)
+        }
+    } else {
+        0
+    };
+    let rem_after_pending = remaining.saturating_sub(pending_secs);
+    let missing_secs = if has_missing_seg {
+        (mis_ms / 1000).min(rem_after_pending)
+    } else {
+        0
+    };
+
+    // Attribute non-missing sub-second floor truncation drift back to present non-missing categories
+    // so `Totals` sum cleanly to `span_secs` instead of inflating `missing_secs`.
+    let drift = rem_after_pending.saturating_sub(missing_secs);
+    if drift > 0 {
+        if obs_ms > 0 {
+            observed_secs += drift;
+        } else if asl_ms > 0 {
+            asleep_secs += drift;
+        } else if pau_ms > 0 {
+            paused_secs += drift;
+        } else if stp_ms > 0 {
+            agent_stopped_secs += drift;
+        } else if pen_ms > 0 {
+            pending_secs += drift;
+        }
+    }
+
+    (
+        observed_secs,
+        asleep_secs,
+        paused_secs,
+        agent_stopped_secs,
+        pending_secs,
+        missing_secs,
+    )
+}
+
 /// Phone-specific coverage calculation (`device.kind == "phone"`):
+/// - Anchor at the first `usage_checkpoint` (or earliest non-summary event), excluding midnight-stamped day summaries like `steps`, `battery_sample`, `notification_summary`.
 /// - `usage_checkpoint` intervals define observed time (screen-on/queried without gaps).
 /// - `screen_state` `screen_off` -> `screen_on`/`unlocked` defines standby (`asleep_secs`), overriding checkpoint spans so overnight screen-off shows cleanly as standby rather than missing.
 /// - `device_lifecycle` `shutdown` -> `boot` and `boot` without `shutdown` treat restarts as normal standby/off, never crash gaps.
@@ -682,7 +772,25 @@ fn explain_phone_coverage(
     events: &[CoverageEventRow],
     now_utc_ms: i64,
 ) -> Vec<ExplainedDayCoverage> {
-    let first_event_utc_ms = events[0].start_utc_ms;
+    let Some(first_anchor_ms) = events
+        .iter()
+        .find(|e| e.kind == "usage_checkpoint")
+        .map(|e| e.start_utc_ms)
+        .or_else(|| {
+            events
+                .iter()
+                .find(|e| {
+                    !matches!(
+                        e.kind.as_str(),
+                        "steps" | "battery_sample" | "notification_summary"
+                    )
+                })
+                .map(|e| e.start_utc_ms)
+        })
+    else {
+        return Vec::new();
+    };
+    let first_event_utc_ms = first_anchor_ms;
     let eval_start_base_ms = first_event_utc_ms.max(device_created_at_utc_ms);
 
     let mut checkpoint_raw: Vec<LabeledInterval> = Vec::new();
@@ -1002,50 +1110,14 @@ fn explain_phone_coverage(
             PHONE_PENDING_SYNC_THRESHOLD_MS,
         );
 
-        let sum_ms = |cat: CoverageCategory| -> i64 {
-            segments
-                .iter()
-                .filter(|s| s.category == cat)
-                .map(|s| s.end_utc_ms.saturating_sub(s.start_utc_ms))
-                .sum()
-        };
-
-        let observed_secs = (sum_ms(CoverageCategory::Observed) / 1000).min(span_secs);
-        let asleep_secs = (sum_ms(CoverageCategory::DeviceAsleepOrOff) / 1000)
-            .min(span_secs.saturating_sub(observed_secs));
-        let paused_secs = (sum_ms(CoverageCategory::Paused) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs),
-        );
-        let agent_stopped_secs = (sum_ms(CoverageCategory::AgentNotRunning) / 1000).min(
-            span_secs
-                .saturating_sub(observed_secs)
-                .saturating_sub(asleep_secs)
-                .saturating_sub(paused_secs),
-        );
-        let raw_missing_secs = span_secs
-            .saturating_sub(observed_secs)
-            .saturating_sub(asleep_secs)
-            .saturating_sub(paused_secs)
-            .saturating_sub(agent_stopped_secs);
-
-        let has_missing_seg = segments
-            .iter()
-            .any(|s| s.category == CoverageCategory::Missing);
-        let pending_ms = sum_ms(CoverageCategory::Pending);
-        let (pending_secs, missing_secs) = if pending_ms > 0 {
-            if !has_missing_seg {
-                (raw_missing_secs, 0)
-            } else {
-                let p = (pending_ms / 1000).min(raw_missing_secs);
-                (p, raw_missing_secs.saturating_sub(p))
-            }
-        } else if !has_missing_seg {
-            (0, 0)
-        } else {
-            (0, raw_missing_secs)
-        };
+        let (
+            observed_secs,
+            asleep_secs,
+            paused_secs,
+            agent_stopped_secs,
+            pending_secs,
+            missing_secs,
+        ) = summarize_segment_durations(span_secs, &segments);
 
         result.push(ExplainedDayCoverage {
             summary: ComputedDayCoverage {
@@ -2392,6 +2464,209 @@ mod tests {
         assert_eq!(paused, 3600);
         assert_eq!(missing, 5 * 3600);
         let _ = eval_over_12h;
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn phone_midnight_steps_event_does_not_create_missing_gap_and_uses_standby_label() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_phone_steps_anchor_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+
+        let tz = 19800i32;
+        let d_start = 1_796_581_800_000i64; // 00:00:00 +05:30
+        let cp_start = d_start + 41 * 60 * 1000 + 24_000; // 00:41:24 +05:30
+        let cp_end = cp_start + 30 * 60 * 1000; // 01:11:24 +05:30
+
+        sqlx::query(
+            "INSERT INTO devices (id, name, kind, token_hash, token_prefix, created_at_utc_ms)
+             VALUES ('p_anchor', 'a33-phone', 'phone', 'hash_pa', 'pth_pa', ?);",
+        )
+        .bind(d_start - 86_400_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let insert_ev = |rid: &'static str, eid: &'static str, seq: i64, kind: &'static str, s: i64, e: i64, meta: &'static str| {
+            let pool = &pool;
+            async move {
+                sqlx::query(
+                    "INSERT INTO raw_events (id, device_id, epoch, seq, source, received_at_utc_ms, payload)
+                     VALUES (?, 'p_anchor', 'ep1', ?, 'phone', ?, '{}');",
+                )
+                .bind(rid)
+                .bind(seq)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, start_utc_ms, end_utc_ms, tz_offset_secs, metadata, created_at_utc_ms)
+                     VALUES (?, ?, 'p_anchor', 'ep1', ?, 'phone', ?, ?, ?, ?, ?, ?);",
+                )
+                .bind(eid)
+                .bind(rid)
+                .bind(seq)
+                .bind(kind)
+                .bind(s)
+                .bind(e)
+                .bind(tz)
+                .bind(meta)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        // Midnight-stamped daily steps event MUST NOT pull window start back to 00:00:00.
+        insert_ev(
+            "r1",
+            "e1",
+            1,
+            "steps",
+            d_start,
+            cp_start,
+            "{\"origin_package\":\"com.sec.android.app.shealth\",\"granularity\":\"daily\"}",
+        )
+        .await;
+        insert_ev(
+            "r2",
+            "e2",
+            2,
+            "usage_checkpoint",
+            cp_start,
+            cp_end,
+            "{\"events_emitted\":5,\"sessions_emitted\":2,\"trigger\":\"periodic_work\"}",
+        )
+        .await;
+
+        let rep = explain_filtered(&pool, Some("a33-phone"), None, cp_end)
+            .await
+            .unwrap();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].first_event_utc_ms, cp_start);
+        assert_eq!(rep[0].window_start_utc_ms, cp_start);
+        assert_eq!(rep[0].summary.missing_secs, 0);
+        assert_eq!(rep[0].summary.observed_secs, 30 * 60);
+        assert_eq!(
+            CoverageCategory::DeviceAsleepOrOff.label_for_device(&rep[0].device_kind),
+            "standby"
+        );
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn laptop_short_tail_before_clean_stop_and_subsecond_drift_do_not_inflate_missing() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_laptop_tail_drift_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+
+        let tz = 19800i32;
+        let t0 = 1_796_581_800_100i64; // deliberately non-integer-second ms
+        let t_s1 = t0 + 15_400;
+        let t_stop = t_s1 + 4_800; // < 15_000 SAMPLE_INTERVAL_MS before clean agent_stop
+        let t_resume = t_stop + 10_300;
+        let t_end = t_resume + 250;
+
+        sqlx::query(
+            "INSERT INTO devices (id, name, kind, token_hash, token_prefix, created_at_utc_ms)
+             VALUES ('l_tail', 'g15-windows', 'laptop', 'hash_lt', 'pth_lt', ?);",
+        )
+        .bind(t0)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let insert_ev = |rid: &'static str, eid: &'static str, seq: i64, kind: &'static str, s: i64, e: i64, meta: &'static str| {
+            let pool = &pool;
+            async move {
+                sqlx::query(
+                    "INSERT INTO raw_events (id, device_id, epoch, seq, source, received_at_utc_ms, payload)
+                     VALUES (?, 'l_tail', 'ep1', ?, 'laptop', ?, '{}');",
+                )
+                .bind(rid)
+                .bind(seq)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, start_utc_ms, end_utc_ms, tz_offset_secs, metadata, created_at_utc_ms)
+                     VALUES (?, ?, 'l_tail', 'ep1', ?, 'laptop', ?, ?, ?, ?, ?, ?);",
+                )
+                .bind(eid)
+                .bind(rid)
+                .bind(seq)
+                .bind(kind)
+                .bind(s)
+                .bind(e)
+                .bind(tz)
+                .bind(meta)
+                .bind(e)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        insert_ev("lr1", "le1", 1, "system_sample", t0, t0, "{}").await;
+        insert_ev("lr2", "le2", 2, "system_sample", t_s1, t_s1, "{}").await;
+        insert_ev(
+            "lr3",
+            "le3",
+            3,
+            "device_lifecycle",
+            t_stop,
+            t_stop,
+            "{\"state\":\"agent_stop\",\"reason\":\"clean_exit\"}",
+        )
+        .await;
+        insert_ev(
+            "lr4",
+            "le4",
+            4,
+            "device_lifecycle",
+            t_resume,
+            t_resume,
+            "{\"state\":\"agent_start\",\"reason\":\"clean\"}",
+        )
+        .await;
+        insert_ev("lr5", "le5", 5, "system_sample", t_end, t_end, "{}").await;
+
+        let rep = explain_filtered(&pool, Some("g15-windows"), None, t_end)
+            .await
+            .unwrap();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].summary.missing_secs, 0);
+        assert!(
+            !rep[0]
+                .segments
+                .iter()
+                .any(|s| s.category == CoverageCategory::Missing)
+        );
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

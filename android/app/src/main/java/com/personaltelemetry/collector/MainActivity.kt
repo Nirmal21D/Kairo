@@ -2,31 +2,28 @@ package com.personaltelemetry.collector
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,26 +32,46 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.personaltelemetry.collector.data.EventDraft
-import com.personaltelemetry.collector.data.UlidGenerator
-import com.personaltelemetry.collector.network.TailnetUrlValidator
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import com.personaltelemetry.collector.data.PrivacyMode
+import com.personaltelemetry.collector.health.BatteryCollector
+import com.personaltelemetry.collector.health.HealthConnectStatus
+import com.personaltelemetry.collector.health.OneUiHealthChecker
+import com.personaltelemetry.collector.health.StepsCollectOutcome
+import com.personaltelemetry.collector.health.StepsCollector
 import com.personaltelemetry.collector.sync.IngestSyncWorker
+import com.personaltelemetry.collector.sync.UsageCollectWorker
+import com.personaltelemetry.collector.ui.AppPrivacyScreen
+import com.personaltelemetry.collector.ui.HomeScreen
+import com.personaltelemetry.collector.ui.SettingsScreen
+import com.personaltelemetry.collector.ui.theme.StatusPill
+import com.personaltelemetry.collector.ui.theme.TelemetryColors
+import com.personaltelemetry.collector.ui.theme.TelemetryTheme
+import com.personaltelemetry.collector.usage.CollectOutcome
+import com.personaltelemetry.collector.usage.UsageCollector
+import com.personaltelemetry.collector.usage.UsagePermissionHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val app = application as TelemetryApp
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                CollectorScreen(app)
+            TelemetryTheme {
+                CollectorScreen(app = app, activityLifecycle = lifecycle)
             }
         }
     }
@@ -62,196 +79,252 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CollectorScreen(app: TelemetryApp) {
+private fun CollectorScreen(
+    app: TelemetryApp,
+    activityLifecycle: Lifecycle,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var selectedTab by remember { mutableIntStateOf(0) }
     val state by app.queueDao.observeState().collectAsState(initial = null)
     val pendingCount by app.queueDao.observePendingCount().collectAsState(initial = 0)
     val quarantinedCount by app.queueDao.observeQuarantinedCount().collectAsState(initial = 0)
     val recentQuarantined by app.queueDao.observeRecentQuarantined().collectAsState(initial = emptyList())
-    val scope = rememberCoroutineScope()
+    val privacyRules by app.queueDao.observePrivacyRules().collectAsState(initial = emptyList())
+    val diagnostics by app.settings.diagnosticsFlow.collectAsState()
+
+    val workManager = remember(context) { WorkManager.getInstance(context) }
+    val collectWorkInfos by workManager
+        .getWorkInfosForUniqueWorkFlow(UsageCollectWorker.PERIODIC_COLLECT_WORK_NAME)
+        .collectAsState(initial = emptyList())
+    val syncWorkInfos by workManager
+        .getWorkInfosForUniqueWorkFlow(IngestSyncWorker.PERIODIC_WORK_NAME)
+        .collectAsState(initial = emptyList())
+
+    var usageAccessGranted by remember { mutableStateOf(UsagePermissionHelper.hasUsageAccess(context)) }
+    var bgHealth by remember { mutableStateOf(OneUiHealthChecker.inspect(context)) }
+    var hcStatus by remember {
+        mutableStateOf(
+            HealthConnectStatus(
+                sdkStatus = HealthConnectClient.SDK_UNAVAILABLE,
+                available = false,
+                updateRequired = false,
+                readStepsGranted = false,
+                backgroundReadSupported = false,
+                backgroundReadGranted = false,
+            ),
+        )
+    }
+    var uiBanner by remember { mutableStateOf("") }
+
+    fun refreshSystemChecks() {
+        usageAccessGranted = UsagePermissionHelper.hasUsageAccess(context)
+        bgHealth = OneUiHealthChecker.inspect(context)
+        scope.launch {
+            hcStatus = withContext(Dispatchers.IO) { StepsCollector.inspectStatus(context) }
+        }
+    }
+
+    val healthConnectPermLauncher = rememberLauncherForActivityResult(
+        contract = PermissionController.createRequestPermissionResultContract(),
+    ) { _ ->
+        scope.launch {
+            val latestStatus = withContext(Dispatchers.IO) { StepsCollector.inspectStatus(context) }
+            hcStatus = latestStatus
+            if (latestStatus.readStepsGranted) {
+                val out = withContext(Dispatchers.IO) {
+                    StepsCollector.collectOnce(
+                        context = context,
+                        dao = app.queueDao,
+                        settings = app.settings,
+                        inBackground = false,
+                    )
+                }
+                if (out is StepsCollectOutcome.Collected && out.bucketsQueued > 0) {
+                    IngestSyncWorker.enqueueImmediate(app, trigger = "manual", collectBeforeFlush = false)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         app.queueDao.ensureInitialized()
+        withContext(Dispatchers.IO) {
+            UsageCollector.refreshInstalledAppsAndRules(context, app.queueDao)
+        }
+        refreshSystemChecks()
     }
 
-    var uiBanner by remember { mutableStateOf("") }
+    DisposableEffect(activityLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                scope.launch {
+                    val granted = UsagePermissionHelper.hasUsageAccess(context)
+                    usageAccessGranted = granted
+                    bgHealth = OneUiHealthChecker.inspect(context)
+                    val latestHc = withContext(Dispatchers.IO) { StepsCollector.inspectStatus(context) }
+                    hcStatus = latestHc
+
+                    var shouldSync = false
+                    if (granted) {
+                        val out = withContext(Dispatchers.IO) {
+                            UsageCollector.collectOnce(
+                                context = context,
+                                dao = app.queueDao,
+                                settings = app.settings,
+                                trigger = "app_open",
+                            )
+                        }
+                        if (out is CollectOutcome.Collected) shouldSync = true
+                    }
+                    if (latestHc.readStepsGranted) {
+                        val stepsOut = withContext(Dispatchers.IO) {
+                            StepsCollector.collectOnce(
+                                context = context,
+                                dao = app.queueDao,
+                                settings = app.settings,
+                                inBackground = false,
+                            )
+                        }
+                        if (stepsOut is StepsCollectOutcome.Collected && stepsOut.bucketsQueued > 0) {
+                            shouldSync = true
+                        }
+                    }
+                    val batQueued = withContext(Dispatchers.IO) {
+                        BatteryCollector.collectIfChanged(context, app.queueDao, app.settings)
+                    }
+                    if (batQueued) shouldSync = true
+                    if (shouldSync && app.settings.isConfigured()) {
+                        IngestSyncWorker.enqueueImmediate(
+                            app,
+                            trigger = "app_open",
+                            collectBeforeFlush = false,
+                        )
+                    }
+                }
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                refreshSystemChecks()
+            }
+        }
+        activityLifecycle.addObserver(observer)
+        onDispose { activityLifecycle.removeObserver(observer) }
+    }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Personal Telemetry (M1)") }) },
+        containerColor = TelemetryColors.Bg,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = TelemetryColors.Bg,
+                    titleContentColor = TelemetryColors.TextPrimary,
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "Personal Telemetry",
+                            fontWeight = FontWeight.Bold,
+                        )
+                        StatusPill(
+                            label = if (state?.isPaused == true) "Paused" else if (bgHealth.tailscaleVpnActive) "Live" else "Offline",
+                            fg = if (state?.isPaused == true) TelemetryColors.Warn else if (bgHealth.tailscaleVpnActive) TelemetryColors.Ok else TelemetryColors.TextSecondary,
+                            bg = if (state?.isPaused == true) TelemetryColors.WarnBg else if (bgHealth.tailscaleVpnActive) TelemetryColors.OkBg else TelemetryColors.SurfaceHigh,
+                            showDot = true,
+                        )
+                    }
+                },
+            )
+        },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = TelemetryColors.Surface,
+            ) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = {},
-                    label = { Text("Setup & Health") },
+                    icon = { Icon(Icons.Rounded.Dashboard, contentDescription = null) },
+                    label = { Text("Home") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = {},
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (!diagnostics.hasCompletedAppReview) {
+                                    Badge(containerColor = TelemetryColors.Violet)
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Rounded.Shield, contentDescription = null)
+                        }
+                    },
+                    label = { Text("Privacy") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                     label = { Text("Settings") },
                 )
             }
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (selectedTab == 0) {
-                val authWarn = app.settings.authErrorWarning
-                if (authWarn.isNotEmpty()) {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            authWarn,
-                            modifier = Modifier.padding(12.dp),
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                    }
-                }
-
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Sync & Queue Status", style = MaterialTheme.typography.titleMedium)
-                        Text("Server: ${app.settings.serverUrl.ifEmpty { "(not configured — open Settings)" }}")
-                        Text("Epoch: ${state?.epoch ?: "..."}")
-                        Text("Next seq: ${state?.nextSeq ?: 1}")
-                        Text("Queued events: $pendingCount | Quarantined: $quarantinedCount")
-                        val syncTime = app.settings.lastSyncUtcMs.let { ts ->
-                            if (ts <= 0L) "Never"
-                            else SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ts))
-                        }
-                        Text("Last sync ($syncTime): ${app.settings.lastSyncStatus}")
-                        if (uiBanner.isNotEmpty()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(uiBanner, color = MaterialTheme.colorScheme.primary)
+        when (selectedTab) {
+            0 -> HomeScreen(
+                app = app,
+                padding = padding,
+                diagnostics = diagnostics,
+                stateEpoch = state?.epoch ?: "…",
+                nextSeq = state?.nextSeq ?: 1L,
+                isPaused = state?.isPaused ?: false,
+                pendingCount = pendingCount,
+                quarantinedCount = quarantinedCount,
+                recentQuarantined = recentQuarantined,
+                usageAccessGranted = usageAccessGranted,
+                bgHealth = bgHealth,
+                hcStatus = hcStatus,
+                collectWorkState = formatWorkState(collectWorkInfos),
+                syncWorkState = formatWorkState(syncWorkInfos),
+                privateAppsCount = privacyRules.count { it.mode != PrivacyMode.VISIBLE.storageKey },
+                totalAppsCount = privacyRules.size,
+                uiBanner = uiBanner,
+                onBanner = { uiBanner = it },
+                onRefreshSystemChecks = { refreshSystemChecks() },
+                onRequestHealthPermissions = {
+                    val perms = StepsCollector.permissionsToRequest(hcStatus)
+                    healthConnectPermLauncher.launch(perms)
+                },
+                onOpenPrivacyTab = { selectedTab = 1 },
+                onOpenSettingsTab = { selectedTab = 2 },
+            )
+            1 -> AppPrivacyScreen(
+                app = app,
+                padding = padding,
+                rules = privacyRules,
+                appReviewDone = diagnostics.hasCompletedAppReview,
+                onConfirmReview = { app.settings.hasCompletedAppReview = true },
+                onRefreshApps = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            UsageCollector.refreshInstalledAppsAndRules(context, app.queueDao)
                         }
                     }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            scope.launch {
-                                val now = System.currentTimeMillis()
-                                val tzSecs = TimeZone.getDefault().getOffset(now) / 1000
-                                val sessionId = UlidGenerator.newUlid(now)
-                                val inserted = app.queueDao.enqueueEvents(
-                                    listOf(
-                                        EventDraft(
-                                            source = "phone",
-                                            kind = "screen_session",
-                                            startUtcMs = now - 5_000,
-                                            endUtcMs = now,
-                                            tzOffsetSecs = tzSecs,
-                                            value = 5.0,
-                                            metadataJson = """{"package":"com.personaltelemetry.collector.test","category":"test","session_id":"$sessionId","closed_reason":"flush","duration_ms":5000}""",
-                                        ),
-                                    ),
-                                    nowMs = now,
-                                )
-                                IngestSyncWorker.enqueueImmediate(app)
-                                uiBanner = "Queued test event seq=${inserted.first().seq}; WorkManager sync triggered."
-                            }
-                        },
-                    ) {
-                        Text("Send Test Event")
-                    }
-
-                    OutlinedButton(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            IngestSyncWorker.enqueueImmediate(app)
-                            uiBanner = "Triggered WorkManager sync."
-                        },
-                    ) {
-                        Text("Sync Now")
-                    }
-                }
-
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Setup & Health Checklist", style = MaterialTheme.typography.titleMedium)
-                        Text("1. Server URL & Token configured: ${if (app.settings.isConfigured()) "OK" else "Pending"}")
-                        Text("2. Tailscale URL guard: ${if (TailnetUrlValidator.validate(app.settings.serverUrl).valid) "OK" else "Pending"}")
-                        Text("3. Usage Data Access (M2): coming in Milestone 2")
-                        Text("4. One UI Unrestricted Battery (M3): coming in Milestone 3")
-                        Text("5. Health Connect Steps (M4): coming in Milestone 4")
-                    }
-                }
-
-                if (recentQuarantined.isNotEmpty()) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Recent Quarantined Events (400)", style = MaterialTheme.typography.titleMedium)
-                            recentQuarantined.take(5).forEach { q ->
-                                Text("seq=${q.seq} | HTTP ${q.httpStatus}: ${q.reason}", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-            } else {
-                var urlInput by remember { mutableStateOf(app.settings.serverUrl) }
-                var tokenInput by remember { mutableStateOf(app.settings.getDeviceToken()) }
-                var testResult by remember { mutableStateOf("") }
-
-                Text("Server & Token Settings", style = MaterialTheme.typography.titleMedium)
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    label = { Text("Server URL (e.g. http://100.75.204.81:8080)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = tokenInput,
-                    onValueChange = { tokenInput = it },
-                    label = { Text("Device Bearer Token (pth_...)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                val urlCheck = TailnetUrlValidator.validate(urlInput)
-                if (urlInput.isNotBlank() && !urlCheck.valid) {
-                    Text(urlCheck.error, color = MaterialTheme.colorScheme.error)
-                }
-
-                Button(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        scope.launch {
-                            app.settings.serverUrl = urlInput
-                            app.settings.setDeviceToken(tokenInput)
-                            testResult = "Testing connection..."
-                            val res = app.ingestClient.testConnection(urlInput, tokenInput)
-                            testResult = res.message
-                            if (res.ok) {
-                                app.settings.authErrorWarning = ""
-                            }
-                        }
-                    },
-                ) {
-                    Text("Save & Test Connection")
-                }
-
-                if (testResult.isNotEmpty()) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Text(testResult, modifier = Modifier.padding(12.dp))
-                    }
-                }
-            }
+                },
+            )
+            else -> SettingsScreen(
+                app = app,
+                padding = padding,
+                onConfigSaved = { refreshSystemChecks() },
+            )
         }
     }
+}
+
+private fun formatWorkState(infos: List<WorkInfo>): String {
+    val active = infos.firstOrNull() ?: return "Not scheduled"
+    return active.state.name
 }

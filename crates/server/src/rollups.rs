@@ -40,6 +40,12 @@ pub async fn rebuild_rollups(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
                     WHEN 'listen' THEN COALESCE(json_extract(metadata, '$.artist_name'), '')
                     WHEN 'device_lifecycle' THEN COALESCE(json_extract(metadata, '$.state'), '')
                     WHEN 'steps' THEN COALESCE(json_extract(metadata, '$.origin_package'), '')
+                    WHEN 'notification_summary' THEN COALESCE(
+                        NULLIF(json_extract(metadata, '$.package'), ''),
+                        json_extract(metadata, '$.app'),
+                        ''
+                    )
+                    WHEN 'battery_sample' THEN COALESCE(json_extract(metadata, '$.charge_source'), '')
                     ELSE ''
                 END AS subject,
                 COUNT(*) AS event_count,

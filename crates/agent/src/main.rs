@@ -97,6 +97,14 @@ struct Cli {
     /// Normal interval (seconds) between system_sample events (drops to sample_secs on slowdown).
     #[arg(long, env = "TELEMETRY_SYSTEM_SAMPLE_SECS", default_value_t = 15)]
     system_sample_secs: u64,
+
+    /// Opt-in: prevent idle timeouts while audio playback is active (bounded by --max-audio-idle-secs).
+    #[arg(long, env = "TELEMETRY_SUPPRESS_IDLE_ON_AUDIO", default_value_t = false)]
+    suppress_idle_on_audio: bool,
+
+    /// Maximum seconds without keyboard/mouse input during which audio playback can suppress idle when opted in.
+    #[arg(long, env = "TELEMETRY_MAX_AUDIO_IDLE_SECS", default_value_t = 1800)]
+    max_audio_idle_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -277,6 +285,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         system_sample_interval_ms: (cli.system_sample_secs.max(5) as i64) * 1000,
         ignored_apps: initial_ignored,
         ignore_mode,
+        suppress_idle_on_audio: cli.suppress_idle_on_audio,
+        max_audio_idle_ms: cli.max_audio_idle_secs.max(60) * 1000,
         ..SamplerConfig::default()
     };
 

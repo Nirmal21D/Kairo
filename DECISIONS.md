@@ -43,6 +43,7 @@ This file replaces the static planning PDFs as the living record of architectura
 ## Before Deployment Checklist
 Complete these hardening steps before treating the server/agent deployment as final (and again when migrating from G15 to the Inspiron 3542):
 - [ ] **Rotate `g15-windows` token offline:** Run `telemetry-server --db-path "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry.db" device rotate g15-windows` locally, write it directly to `agent-token` (do not paste the plaintext token into chat/terminals stored in transcripts), and restart `PersonalTelemetryHubAgent`.
+- [ ] **Rotate `a33-phone` token offline:** Run `telemetry-server --db-path "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry.db" device rotate a33-phone` locally and paste the new token into the Android app's Settings screen (`Edit connection`) — stored only in Android Keystore `AES/GCM` encrypted preferences, never in repo/logs.
 - [ ] **Reset ListenBrainz token & update Metrolist:** Generate a fresh user token on `listenbrainz.org/settings/`, update `LISTENBRAINZ_TOKEN` in `%LOCALAPPDATA%\PersonalTelemetryHub\server.env` (or `/etc/telemetry-hub/server.env` on Inspiron) and restart `telemetry-server`, and update the token in Metrolist on your phone.
 - [ ] **Verify real contact in `LISTENBRAINZ_CONTACT`:** Confirm `LISTENBRAINZ_CONTACT` holds a real reachable email address or repository URL for the `User-Agent` header.
 - [ ] **Review file permissions on all secret/config files:**

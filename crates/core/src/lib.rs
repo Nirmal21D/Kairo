@@ -161,7 +161,16 @@ fn validate_metadata_allowlist(
 ) -> Result<(), String> {
     let allowed: &[&str] = match kind {
         "device_lifecycle" => &["state", "reason", "gap_secs", "agent_version", "previous_exit"],
-        "app_focus" => &["app", "session_id", "closed_reason", "merged", "idle"],
+        "app_focus" => &[
+            "app",
+            "session_id",
+            "closed_reason",
+            "merged",
+            "idle",
+            "input_active_secs",
+            "audio_active",
+            "mic_active",
+        ],
         "system_sample" => &[
             "cpu_pct",
             "ram_used_mb",
@@ -173,6 +182,13 @@ fn validate_metadata_allowlist(
             "top_processes",
             "agent_cpu_pct",
             "agent_ram_mb",
+            "net_rx_kb_s",
+            "net_tx_kb_s",
+            "battery_pct",
+            "on_ac_power",
+            "audio_playing",
+            "mic_in_use",
+            "disk_free_pct",
         ],
         "screen_session" => &[
             "package",
@@ -185,6 +201,8 @@ fn validate_metadata_allowlist(
         "screen_state" => &["state", "reason"],
         "usage_checkpoint" => &["events_emitted", "sessions_emitted", "trigger"],
         "steps" => &["origin_package", "granularity"],
+        "notification_summary" => &["package", "app", "count"],
+        "battery_sample" => &["battery_pct", "is_charging", "charge_source"],
         "listen" => &[
             "track_name",
             "artist_name",
@@ -398,6 +416,59 @@ fn validate_metadata_allowlist(
                 if !matches!(gran, "bucket" | "hourly" | "daily") {
                     return Err(format!(
                         "event seq {seq}: invalid steps granularity '{gran}'"
+                    ));
+                }
+            }
+        }
+        "notification_summary" => {
+            let pkg = metadata
+                .get("package")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let app = metadata
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(ident) = pkg.or(app) else {
+                return Err(format!(
+                    "event seq {seq}: notification_summary requires non-empty metadata.package or metadata.app"
+                ));
+            };
+            validate_name_no_path_or_url(seq, "notification_summary package/app", ident)?;
+            if let Some(p) = pkg {
+                validate_name_no_path_or_url(seq, "metadata.package", p)?;
+            }
+            if let Some(a) = app {
+                validate_name_no_path_or_url(seq, "metadata.app", a)?;
+            }
+            if let Some(cnt) = metadata.get("count")
+                && cnt.as_u64().is_none()
+            {
+                return Err(format!(
+                    "event seq {seq}: notification_summary.count must be a non-negative integer"
+                ));
+            }
+        }
+        "battery_sample" => {
+            if let Some(pct_val) = metadata.get("battery_pct") {
+                let pct = pct_val.as_u64().ok_or_else(|| {
+                    format!("event seq {seq}: battery_sample.battery_pct must be an integer 0..=100")
+                })?;
+                if pct > 100 {
+                    return Err(format!(
+                        "event seq {seq}: battery_sample.battery_pct ({pct}) out of range 0..=100"
+                    ));
+                }
+            }
+            if let Some(src_val) = metadata.get("charge_source") {
+                let src = src_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: battery_sample.charge_source must be a string")
+                })?;
+                if !matches!(src, "ac" | "usb" | "wireless" | "battery") {
+                    return Err(format!(
+                        "event seq {seq}: invalid battery_sample charge_source '{src}'"
                     ));
                 }
             }
@@ -640,6 +711,72 @@ mod tests {
                 metadata: serde_json::json!({
                     "origin_package": "com.sec.android.app.shealth",
                     "granularity": "daily"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // New notification_summary & battery_sample + extended laptop focus/system fields.
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "notification_summary".to_owned(),
+                value: Some(4.0),
+                metadata: serde_json::json!({"package": "(private)", "app": "(private)", "count": 4})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "notification_summary".to_owned(),
+                value: Some(1.0),
+                metadata: serde_json::json!({"package": "com.reddit.frontpage", "title": "secret"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "battery_sample".to_owned(),
+                value: Some(82.0),
+                metadata: serde_json::json!({"battery_pct": 82, "is_charging": true, "charge_source": "ac"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "laptop".to_owned(),
+                kind: "system_sample".to_owned(),
+                metadata: serde_json::json!({
+                    "cpu_pct": 14.5,
+                    "net_rx_kb_s": 210.4,
+                    "net_tx_kb_s": 18.2,
+                    "battery_pct": 88,
+                    "on_ac_power": true,
+                    "audio_playing": true,
+                    "mic_in_use": false,
+                    "disk_free_pct": 42.5
                 })
                 .as_object()
                 .unwrap()

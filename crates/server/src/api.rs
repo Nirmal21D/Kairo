@@ -12,6 +12,7 @@ use crate::{
     queries::{
         self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
     },
+    sleep::{self, SleepQuery, SleepSummaryResponse},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,6 +118,15 @@ pub async fn get_doomscroll(
         count: sessions.len(),
         sessions,
     }))
+}
+
+/// `GET /v1/sleep` — returns server-inferred overnight sleep estimates from screen-off intervals.
+pub async fn get_sleep(
+    State(pool): State<SqlitePool>,
+    Query(filter): Query<SleepQuery>,
+) -> Result<Json<SleepSummaryResponse>, ApiError> {
+    let summary = sleep::compute_inferred_sleep(&pool, filter.days.unwrap_or(7)).await?;
+    Ok(Json(summary))
 }
 
 #[cfg(test)]

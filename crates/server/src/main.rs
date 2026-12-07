@@ -9,6 +9,7 @@ mod listenbrainz;
 mod purge;
 mod queries;
 mod rollups;
+mod sleep;
 
 use std::{
     ffi::OsString,
@@ -186,6 +187,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/v1/coverage", get(api::get_coverage))
         .route("/v1/connectors", get(api::get_connectors))
         .route("/v1/doomscroll", get(api::get_doomscroll))
+        .route("/v1/sleep", get(api::get_sleep))
         .with_state(pool)
 }
 
@@ -440,10 +442,13 @@ fn print_coverage_explanation(reports: &[coverage::ExplainedDayCoverage]) {
             dashboard::format_local_time(rep.first_event_utc_ms, tz),
             rep.summary.event_count,
         );
+        let asleep_label =
+            coverage::CoverageCategory::DeviceAsleepOrOff.label_for_device(&rep.device_kind);
         println!(
-            "Totals: observed={}s ({}) | device asleep/off={}s ({}) | paused={}s ({}) | agent not running={}s ({}) | pending={}s ({}) | missing={}s ({})",
+            "Totals: observed={}s ({}) | {}={}s ({}) | paused={}s ({}) | agent not running={}s ({}) | pending={}s ({}) | missing={}s ({})",
             rep.summary.observed_secs,
             dashboard::format_duration(rep.summary.observed_secs * 1000),
+            asleep_label,
             rep.summary.asleep_secs,
             dashboard::format_duration(rep.summary.asleep_secs * 1000),
             rep.summary.paused_secs,
@@ -462,7 +467,7 @@ fn print_coverage_explanation(reports: &[coverage::ExplainedDayCoverage]) {
                 "  {} -> {} | {:<17} | {:>5}s ({:<6}) | {} -> {}",
                 dashboard::format_local_time(seg.start_utc_ms, tz),
                 dashboard::format_local_time(seg.end_utc_ms, tz),
-                seg.category.label(),
+                seg.category.label_for_device(&rep.device_kind),
                 dur_s,
                 dashboard::format_duration(dur_ms),
                 seg.start_event,

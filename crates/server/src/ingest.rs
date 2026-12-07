@@ -129,6 +129,49 @@ pub async fn handle_ingest(
             );
         }
 
+        let is_daily_steps = event.kind.trim() == "steps"
+            && event
+                .metadata
+                .get("granularity")
+                .and_then(|v| v.as_str())
+                == Some("daily");
+
+        if is_daily_steps {
+            let (max_existing_end,): (Option<i64>,) = sqlx::query_as(
+                "SELECT MAX(end_utc_ms)
+                 FROM events
+                 WHERE device_id = ?
+                   AND kind = 'steps'
+                   AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
+                     = date((? / 1000) + ?, 'unixepoch');",
+            )
+            .bind(&device.id)
+            .bind(event.start_utc_ms)
+            .bind(event.tz_offset_secs)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| IngestError::Internal(format!("daily steps lookup failed: {e}")))?;
+
+            if max_existing_end.is_some_and(|existing_end| existing_end > event.end_utc_ms) {
+                accepted += 1;
+                continue;
+            }
+
+            sqlx::query(
+                "DELETE FROM events
+                 WHERE device_id = ?
+                   AND kind = 'steps'
+                   AND date((start_utc_ms / 1000) + tz_offset_secs, 'unixepoch')
+                     = date((? / 1000) + ?, 'unixepoch');",
+            )
+            .bind(&device.id)
+            .bind(event.start_utc_ms)
+            .bind(event.tz_offset_secs)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| IngestError::Internal(format!("daily steps replace failed: {e}")))?;
+        }
+
         let meta_json = serde_json::to_string(&event.metadata)
             .map_err(|e| IngestError::Internal(format!("failed to serialize metadata: {e}")))?;
         let event_id = Ulid::new().to_string();
@@ -506,6 +549,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+
+        cleanup(pool, path).await;
+    }
+
+    #[tokio::test]
+    async fn daily_steps_ingest_is_idempotent_across_upward_downward_and_reinstall_batches() {
+        let (app, pool, path) = setup_test_app("daily_steps_idempotent").await;
+        let dev = devices::create_device(&pool, "a33-phone", DeviceKind::Phone)
+            .await
+            .unwrap();
+
+        let day_start = 1_796_581_800_000i64; // 2026-12-07 00:00:00 +05:30
+        let mk_steps = |seq: i64, end_ms: i64, count: f64| {
+            let mut metadata = Map::new();
+            metadata.insert(
+                "origin_package".to_owned(),
+                json!("com.sec.android.app.shealth"),
+            );
+            metadata.insert("granularity".to_owned(), json!("daily"));
+            IngestEvent {
+                seq,
+                source: "phone".to_owned(),
+                kind: "steps".to_owned(),
+                start_utc_ms: day_start,
+                end_utc_ms: end_ms,
+                tz_offset_secs: 19800,
+                value: Some(count),
+                metadata,
+            }
+        };
+
+        // Upward intraday syncs: 300 -> 510, then downward revision -> 480.
+        for (seq, end_ms, count) in [
+            (1, day_start + 3_600_000, 300.0),
+            (2, day_start + 7_200_000, 510.0),
+            (3, day_start + 10_800_000, 480.0),
+        ] {
+            let body = serde_json::to_vec(&IngestBatchRequest {
+                epoch: "ep-1".to_owned(),
+                events: vec![mk_steps(seq, end_ms, count)],
+            })
+            .unwrap();
+            let (status, _) = post_ingest(&app, Some(&dev.plaintext_token), body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        // Simulate app reinstall (fresh epoch) re-sending 480 AND an out-of-order stale 300 retry.
+        let reinstall_body = serde_json::to_vec(&IngestBatchRequest {
+            epoch: "ep-reinstall".to_owned(),
+            events: vec![
+                mk_steps(1, day_start + 10_800_000, 480.0),
+                mk_steps(2, day_start + 3_600_000, 300.0),
+            ],
+        })
+        .unwrap();
+        let (status, _) = post_ingest(&app, Some(&dev.plaintext_token), reinstall_body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let rows: Vec<(f64, i64)> = sqlx::query_as(
+            "SELECT value, end_utc_ms FROM events WHERE device_id = ? AND kind = 'steps';",
+        )
+        .bind(&dev.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 480.0);
+        assert_eq!(rows[0].1, day_start + 10_800_000);
 
         cleanup(pool, path).await;
     }

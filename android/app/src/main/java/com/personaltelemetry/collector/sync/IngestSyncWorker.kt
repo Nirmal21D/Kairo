@@ -11,11 +11,15 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.personaltelemetry.collector.TelemetryApp
 import com.personaltelemetry.collector.data.QueueDao
 import com.personaltelemetry.collector.data.SettingsStore
+import com.personaltelemetry.collector.health.BatteryCollector
+import com.personaltelemetry.collector.health.StepsCollector
 import com.personaltelemetry.collector.network.IngestClient
 import com.personaltelemetry.collector.network.IngestResult
+import com.personaltelemetry.collector.usage.UsageCollector
 import java.util.concurrent.TimeUnit
 
 sealed interface FlushOutcome {
@@ -96,11 +100,34 @@ class IngestSyncWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as TelemetryApp
+        val collectFirst = inputData.getBoolean(KEY_COLLECT_BEFORE_FLUSH, true)
+        val trigger = inputData.getString(KEY_TRIGGER) ?: "periodic_work"
+        if (collectFirst) {
+            UsageCollector.collectOnce(
+                context = applicationContext,
+                dao = app.queueDao,
+                settings = app.settings,
+                trigger = trigger,
+            )
+            StepsCollector.collectOnce(
+                context = applicationContext,
+                dao = app.queueDao,
+                settings = app.settings,
+                inBackground = true,
+            )
+            BatteryCollector.collectIfChanged(
+                context = applicationContext,
+                dao = app.queueDao,
+                settings = app.settings,
+            )
+        }
         return runSync(app.queueDao, app.settings, app.ingestClient)
     }
 
     companion object {
-        private const val PERIODIC_WORK_NAME = "telemetry_periodic_ingest_sync"
+        const val KEY_TRIGGER = "trigger"
+        const val KEY_COLLECT_BEFORE_FLUSH = "collect_before_flush"
+        const val PERIODIC_WORK_NAME = "telemetry_periodic_ingest_sync"
         private const val ONE_TIME_WORK_NAME = "telemetry_immediate_ingest_sync"
 
         suspend fun runSync(
@@ -112,6 +139,7 @@ class IngestSyncWorker(
                 settings.lastSyncStatus = "Waiting for server URL & token"
                 return Result.success()
             }
+            settings.markConfiguredIfReady()
 
             return when (val out = BatchUploader.flushAll(dao, client, settings.serverUrl, settings.getDeviceToken())) {
                 is FlushOutcome.Idle -> {
@@ -146,6 +174,12 @@ class IngestSyncWorker(
                 .build()
             val req = PeriodicWorkRequestBuilder<IngestSyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
+                .setInputData(
+                    workDataOf(
+                        KEY_TRIGGER to "periodic_work",
+                        KEY_COLLECT_BEFORE_FLUSH to true,
+                    ),
+                )
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -155,12 +189,22 @@ class IngestSyncWorker(
             )
         }
 
-        fun enqueueImmediate(context: Context) {
+        fun enqueueImmediate(
+            context: Context,
+            trigger: String = "manual",
+            collectBeforeFlush: Boolean = false,
+        ) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
             val req = OneTimeWorkRequestBuilder<IngestSyncWorker>()
                 .setConstraints(constraints)
+                .setInputData(
+                    workDataOf(
+                        KEY_TRIGGER to trigger,
+                        KEY_COLLECT_BEFORE_FLUSH to collectBeforeFlush,
+                    ),
+                )
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
