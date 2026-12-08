@@ -53,7 +53,7 @@ struct Span {
 
 /// Infers approximate overnight sleep windows purely from phone `screen_state`
 /// (`screen_off`/`locked` -> `screen_on`/`unlocked`) stretches >= 3h where no
-/// phone foreground session (>60s) or laptop `app_focus` (>60s) overlaps.
+/// phone foreground session (>60s) or active (`idle != true`) laptop `app_focus` (>60s) overlaps.
 pub async fn compute_inferred_sleep(
     pool: &SqlitePool,
     days: i64,
@@ -105,8 +105,17 @@ pub async fn compute_inferred_sleep(
                     _ => {}
                 }
             }
-            "screen_session" | "app_focus" => {
+            "screen_session" => {
                 if row.end_utc_ms - row.start_utc_ms > 60_000 {
+                    active_blocks.push((row.start_utc_ms, row.end_utc_ms));
+                }
+            }
+            "app_focus" => {
+                let is_idle = serde_json::from_str::<Value>(&row.metadata)
+                    .ok()
+                    .and_then(|v| v.get("idle").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if !is_idle && row.end_utc_ms - row.start_utc_ms > 60_000 {
                     active_blocks.push((row.start_utc_ms, row.end_utc_ms));
                 }
             }
@@ -292,5 +301,63 @@ mod tests {
 
         drop(pool);
         let _ = std::fs::remove_file(&path);
+    }
+
+    async fn run_laptop_idle_split_fixture(idle_flag: bool) -> SleepSummaryResponse {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_sleep_idle_{}_{}.db",
+            idle_flag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let phone = devices::create_device(&pool, "a33", DeviceKind::Phone).await.unwrap();
+        let laptop = devices::create_device(&pool, "g15", DeviceKind::Laptop).await.unwrap();
+
+        let now = devices::now_utc_ms();
+        let tz = 0;
+        let yesterday_midnight = ((now / 86_400_000) - 1) * 86_400_000;
+        let sleep_start = yesterday_midnight - 3_600_000; // day-2 23:00 UTC
+        let wake = yesterday_midnight + 23_400_000; // yesterday 06:30 UTC
+        let focus_start = yesterday_midnight + 3_600_000; // yesterday 01:00 UTC
+        let focus_end = yesterday_midnight + 9_000_000; // yesterday 02:30 UTC (90m)
+        let focus_meta = format!("{{\"app\":\"brave.exe\",\"idle\":{idle_flag}}}");
+
+        sqlx::query("INSERT INTO raw_events (id, device_id, epoch, seq, source, payload, received_at_utc_ms) VALUES ('r1', ?, 'ep', 1, 'phone', '{}', ?), ('r2', ?, 'ep', 2, 'phone', '{}', ?), ('r3', ?, 'ep', 1, 'laptop', '{}', ?);")
+            .bind(&phone.id).bind(now)
+            .bind(&phone.id).bind(now)
+            .bind(&laptop.id).bind(now)
+            .execute(&pool).await.unwrap();
+
+        sqlx::query("INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms) VALUES
+            ('e1', 'r1', ?, 'ep', 1, 'phone', 'screen_state', ?, ?, ?, NULL, '{\"state\":\"screen_off\"}', ?),
+            ('e2', 'r2', ?, 'ep', 2, 'phone', 'screen_state', ?, ?, ?, NULL, '{\"state\":\"screen_on\"}', ?),
+            ('e3', 'r3', ?, 'ep', 1, 'laptop', 'app_focus', ?, ?, ?, 5400, ?, ?);")
+            .bind(&phone.id).bind(sleep_start).bind(sleep_start).bind(tz).bind(now)
+            .bind(&phone.id).bind(wake).bind(wake).bind(tz).bind(now)
+            .bind(&laptop.id).bind(focus_start).bind(focus_end).bind(tz).bind(focus_meta).bind(now)
+            .execute(&pool).await.unwrap();
+
+        let summary = compute_inferred_sleep(&pool, 7).await.unwrap();
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        summary
+    }
+
+    #[tokio::test]
+    async fn idle_laptop_app_focus_does_not_split_sleep() {
+        let summary = run_laptop_idle_split_fixture(true).await;
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.nights[0].duration_secs, 7 * 3600 + 30 * 60);
+    }
+
+    #[tokio::test]
+    async fn active_laptop_app_focus_splits_sleep() {
+        let summary = run_laptop_idle_split_fixture(false).await;
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.nights[0].duration_secs, 4 * 3600);
     }
 }
