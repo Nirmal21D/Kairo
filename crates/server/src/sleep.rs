@@ -21,12 +21,60 @@ pub struct InferredSleepNight {
     pub confidence: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdleSuspectedBlock {
+    pub block_key: String,
+    pub app: String,
+    pub app_start_utc_ms: i64,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub tz_offset_secs: i32,
+    pub charging: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SleepOverrideDecision {
+    Confirmed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawPhoneSessionChunk {
+    pub kind: String,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub tz_offset_secs: i32,
+    pub session_id: Option<String>,
+    pub app: Option<String>,
+    pub closed_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoalescedPhoneSession {
+    pub session_id: String,
+    pub app: String,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub tz_offset_secs: i32,
+    pub closed_reason: Option<String>,
+    pub chunk_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaggedListen {
+    pub start_utc_ms: i64,
+    pub likely_asleep: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepSummaryResponse {
     pub count: usize,
     pub avg_sleep_secs: i64,
     pub disclaimer: String,
     pub nights: Vec<InferredSleepNight>,
+    #[serde(default)]
+    pub idle_suspected: Vec<IdleSuspectedBlock>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -58,8 +106,16 @@ pub async fn compute_inferred_sleep(
     pool: &SqlitePool,
     days: i64,
 ) -> Result<SleepSummaryResponse, sqlx::Error> {
+    compute_inferred_sleep_at(pool, days, devices::now_utc_ms()).await
+}
+
+/// Deterministic version anchored at `now_ms` for static fixture replay tests.
+pub async fn compute_inferred_sleep_at(
+    pool: &SqlitePool,
+    days: i64,
+    now_ms: i64,
+) -> Result<SleepSummaryResponse, sqlx::Error> {
     let clamped_days = days.clamp(1, 30);
-    let now_ms = devices::now_utc_ms();
     let lookback_ms = (clamped_days + 2) * 86_400_000;
     let since_ms = now_ms.saturating_sub(lookback_ms);
 
@@ -239,7 +295,47 @@ pub async fn compute_inferred_sleep(
         avg_sleep_secs,
         disclaimer: "Rough estimate inferred from overnight phone screen-off stretches with no laptop activity.".to_owned(),
         nights,
+        idle_suspected: Vec::new(),
     })
+}
+
+/// Placeholder stub (unimplemented): preserves each `screen_session` chunk unmerged.
+pub fn coalesce_phone_sessions(events: &[RawPhoneSessionChunk]) -> Vec<CoalescedPhoneSession> {
+    events
+        .iter()
+        .filter(|e| e.kind == "screen_session")
+        .map(|e| CoalescedPhoneSession {
+            session_id: e.session_id.clone().unwrap_or_default(),
+            app: e.app.clone().unwrap_or_else(|| "app".to_owned()),
+            start_utc_ms: e.start_utc_ms,
+            end_utc_ms: e.end_utc_ms,
+            tz_offset_secs: e.tz_offset_secs,
+            closed_reason: e.closed_reason.clone(),
+            chunk_count: 1,
+        })
+        .collect()
+}
+
+/// Placeholder stub (unimplemented): stores nothing yet.
+pub async fn set_sleep_override(
+    _pool: &SqlitePool,
+    _block_key: &str,
+    _decision: SleepOverrideDecision,
+    _custom_start_utc_ms: Option<i64>,
+    _custom_end_utc_ms: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    Ok(())
+}
+
+/// Placeholder stub (unimplemented): returns empty list until likely_asleep derivation lands.
+pub async fn classify_listens_for_sleep(
+    _pool: &SqlitePool,
+    _since_ms: i64,
+    _until_ms: i64,
+    _sleep: &SleepSummaryResponse,
+    _include_sleep_listens: bool,
+) -> Result<Vec<TaggedListen>, sqlx::Error> {
+    Ok(Vec::new())
 }
 
 fn local_dt(utc_ms: i64, offset: UtcOffset) -> Option<OffsetDateTime> {
@@ -359,5 +455,287 @@ mod tests {
         let summary = run_laptop_idle_split_fixture(false).await;
         assert_eq!(summary.count, 1);
         assert_eq!(summary.nights[0].duration_secs, 4 * 3600);
+    }
+
+    #[derive(Deserialize)]
+    struct StrippedFixtureEvent {
+        source: String,
+        kind: String,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        tz_offset_secs: i32,
+        metadata: Value,
+    }
+
+    async fn open_test_db_with_devices(tag: &str) -> (std::path::PathBuf, SqlitePool, String, String) {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_sleep_{tag}_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let phone = devices::create_device(&pool, "a33-test", DeviceKind::Phone).await.unwrap();
+        let laptop = devices::create_device(&pool, "g15-test", DeviceKind::Laptop).await.unwrap();
+        (path, pool, phone.id, laptop.id)
+    }
+
+    async fn insert_fixture_event(
+        pool: &SqlitePool,
+        idx: usize,
+        device_id: Option<&str>,
+        source: &str,
+        kind: &str,
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        tz_offset_secs: i32,
+        metadata: &Value,
+    ) {
+        let raw_id = format!("r_fix_{idx}");
+        let ev_id = format!("e_fix_{idx}");
+        let ext_id = device_id.is_none().then(|| format!("ext_{idx}"));
+        let epoch = device_id.map(|_| "ep");
+        let seq = device_id.map(|_| (idx as i64) + 1);
+        let meta_str = serde_json::to_string(metadata).unwrap();
+        sqlx::query("INSERT INTO raw_events (id, device_id, epoch, seq, source, external_id, payload, received_at_utc_ms) VALUES (?, ?, ?, ?, ?, ?, '{}', ?);")
+            .bind(&raw_id).bind(device_id).bind(epoch).bind(seq).bind(source).bind(ext_id.as_deref()).bind(end_utc_ms)
+            .execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?);")
+            .bind(&ev_id).bind(&raw_id).bind(device_id).bind(epoch).bind(seq).bind(source).bind(kind).bind(ext_id.as_deref())
+            .bind(start_utc_ms).bind(end_utc_ms).bind(tz_offset_secs).bind(meta_str).bind(end_utc_ms)
+            .execute(pool).await.unwrap();
+    }
+
+    #[test]
+    fn coalesce_phone_sessions_merges_flushes_and_breaks_on_switch_or_screen_off() {
+        let t0 = 1_794_092_968_310i64;
+        let events = vec![
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0,
+                end_utc_ms: t0 + 180_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s1".into()),
+                app: Some("SocialApp".into()),
+                closed_reason: Some("flush".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0 + 180_000,
+                end_utc_ms: t0 + 3_780_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s1".into()),
+                app: Some("SocialApp".into()),
+                closed_reason: Some("flush".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0 + 3_780_000,
+                end_utc_ms: t0 + 5_400_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s1".into()),
+                app: Some("SocialApp".into()),
+                closed_reason: Some("app_switch".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0 + 6_000_000,
+                end_utc_ms: t0 + 7_800_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s2".into()),
+                app: Some("SocialApp".into()),
+                closed_reason: Some("flush".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_state".into(),
+                start_utc_ms: t0 + 7_800_000,
+                end_utc_ms: t0 + 7_800_000,
+                tz_offset_secs: 19_800,
+                session_id: None,
+                app: None,
+                closed_reason: Some("screen_off".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0 + 7_920_000,
+                end_utc_ms: t0 + 9_600_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s3".into()),
+                app: Some("SocialApp".into()),
+                closed_reason: Some("app_switch".into()),
+            },
+            RawPhoneSessionChunk {
+                kind: "screen_session".into(),
+                start_utc_ms: t0 + 9_600_000,
+                end_utc_ms: t0 + 9_610_000,
+                tz_offset_secs: 19_800,
+                session_id: Some("s4".into()),
+                app: Some("Launcher".into()),
+                closed_reason: Some("app_switch".into()),
+            },
+        ];
+
+        let coalesced = coalesce_phone_sessions(&events);
+        assert_eq!(coalesced.len(), 4);
+        assert_eq!(coalesced[0].session_id, "s1");
+        assert_eq!(coalesced[0].start_utc_ms, t0);
+        assert_eq!(coalesced[0].end_utc_ms, t0 + 5_400_000);
+        assert_eq!(coalesced[0].chunk_count, 3);
+        assert_eq!(coalesced[0].closed_reason.as_deref(), Some("app_switch"));
+        assert_eq!(coalesced[1].session_id, "s2");
+        assert_eq!(coalesced[2].session_id, "s3");
+        assert_eq!(coalesced[3].session_id, "s4");
+    }
+
+    #[tokio::test]
+    async fn fixture_1_idle_screen_sleep_before_and_after_confirmation() {
+        let (path, pool, phone_id, laptop_id) = open_test_db_with_devices("fix1").await;
+        let items: Vec<StrippedFixtureEvent> = serde_json::from_str(include_str!(
+            "../tests/fixtures/idle_sleep_split_night.json"
+        ))
+        .unwrap();
+
+        for (i, item) in items.iter().enumerate() {
+            let dev = if item.source == "laptop" { &laptop_id } else { &phone_id };
+            insert_fixture_event(
+                &pool,
+                i,
+                Some(dev),
+                &item.source,
+                &item.kind,
+                item.start_utc_ms,
+                item.end_utc_ms,
+                item.tz_offset_secs,
+                &item.metadata,
+            )
+            .await;
+        }
+
+        // All fixture timestamps shifted -30 days to 2026-11-08 (12:30:00 IST anchor).
+        let fixture_now = 1_794_121_200_000i64;
+        let before = compute_inferred_sleep_at(&pool, 7, fixture_now).await.unwrap();
+        assert_eq!(before.count, 0, "unconfirmed idle_suspected must not auto-count as sleep");
+        assert_eq!(before.idle_suspected.len(), 1);
+        let blk = &before.idle_suspected[0];
+        assert_eq!(blk.status, "pending");
+        assert_eq!(blk.app, "SocialApp");
+        assert!(blk.charging);
+        assert_eq!(blk.app_start_utc_ms, 1_794_092_968_310); // 04:39:28.310 IST
+        assert_eq!(blk.start_utc_ms, 1_794_092_968_310 + 15 * 60_000); // 04:54:28.310 IST
+        assert_eq!(blk.end_utc_ms, 1_794_112_512_625); // 10:05:12.625 IST
+
+        set_sleep_override(&pool, &blk.block_key, SleepOverrideDecision::Confirmed, None, None)
+            .await
+            .unwrap();
+
+        let after = compute_inferred_sleep_at(&pool, 7, fixture_now).await.unwrap();
+        assert_eq!(after.count, 1);
+        assert_eq!(after.idle_suspected[0].status, "confirmed");
+        assert_eq!(after.nights[0].wake_day, "2026-11-08");
+        assert_eq!(after.nights[0].sleep_start_utc_ms, 1_794_093_868_310); // 04:54:28.310 IST
+        assert_eq!(after.nights[0].wake_utc_ms, 1_794_120_151_123); // 12:12:31.123 IST screen_on
+        // Net ms = (10:05:12.625 - 04:54:28.310) + (12:12:31.123 - 10:08:54.090)
+        //        = 18_644_315 + 7_417_033 = 26_061_348 ms -> 26_061s (7h 14m 21s)
+        assert_eq!(after.nights[0].duration_secs, 26_061);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn fixture_2_continuous_2h_charging_movie_never_auto_sleeps() {
+        let (path, pool, phone_id, _) = open_test_db_with_devices("fix2").await;
+        let fixture_now = 1_794_121_200_000i64;
+        // 23:30 IST -> 01:30 IST (2h continuous charging movie across 2 flush chunks)
+        let start = 1_794_074_400_000i64; // 23:30 IST
+        let mid = start + 3_600_000;
+        let end = start + 7_200_000; // 01:30 IST
+        let fix = [
+            ("screen_session", start, mid, serde_json::json!({"app":"VideoApp","session_id":"mov1","closed_reason":"flush"})),
+            ("battery_sample", start + 120_000, start + 120_000, serde_json::json!({"battery_pct":45,"is_charging":true})),
+            ("screen_session", mid, end, serde_json::json!({"app":"VideoApp","session_id":"mov1","closed_reason":"app_switch"})),
+            ("battery_sample", end - 60_000, end - 60_000, serde_json::json!({"battery_pct":85,"is_charging":true})),
+            ("screen_state", end + 300_000, end + 300_000, serde_json::json!({"state":"screen_off"})),
+            ("screen_state", end + 3_900_000, end + 3_900_000, serde_json::json!({"state":"screen_on"})),
+        ];
+        for (i, (k, s, e, m)) in fix.iter().enumerate() {
+            insert_fixture_event(&pool, i, Some(&phone_id), "phone", k, *s, *e, 19_800, m).await;
+        }
+
+        let pending = compute_inferred_sleep_at(&pool, 7, fixture_now).await.unwrap();
+        assert_eq!(pending.count, 0, "continuous 2h movie must never auto-promote");
+        assert_eq!(pending.idle_suspected.len(), 1);
+        assert_eq!(pending.idle_suspected[0].status, "pending");
+
+        set_sleep_override(
+            &pool,
+            &pending.idle_suspected[0].block_key,
+            SleepOverrideDecision::Rejected,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let rejected = compute_inferred_sleep_at(&pool, 7, fixture_now).await.unwrap();
+        assert_eq!(rejected.count, 0);
+        assert_eq!(rejected.idle_suspected[0].status, "rejected");
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn fixture_3_screen_off_music_tags_likely_asleep_listens() {
+        let (path, pool, phone_id, _) = open_test_db_with_devices("fix3").await;
+        let fixture_now = 1_794_121_200_000i64;
+        let off = 1_794_074_400_000i64; // 23:30 IST
+        let wake = off + 7 * 3_600_000 + 1_800_000; // 07:00 IST (7h 30m)
+        insert_fixture_event(
+            &pool, 0, Some(&phone_id), "phone", "screen_state", off, off, 19_800,
+            &serde_json::json!({"state":"screen_off"}),
+        ).await;
+        insert_fixture_event(
+            &pool, 1, Some(&phone_id), "phone", "screen_state", wake, wake, 19_800,
+            &serde_json::json!({"state":"screen_on"}),
+        ).await;
+
+        let listen_times = [
+            off - 1_200_000, // 23:10 awake
+            off + 2_700_000, // 00:15 asleep
+            off + 7_200_000, // 01:30 asleep
+            off + 11_700_000, // 02:45 asleep
+        ];
+        for (i, ts) in listen_times.iter().enumerate() {
+            insert_fixture_event(
+                &pool, 10 + i, None, "listenbrainz", "listen", *ts, *ts, 19_800,
+                &serde_json::json!({"track": format!("Track {i}")}),
+            ).await;
+        }
+
+        let summary = compute_inferred_sleep_at(&pool, 7, fixture_now).await.unwrap();
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.nights[0].sleep_start_utc_ms, off);
+        assert_eq!(summary.nights[0].wake_utc_ms, wake);
+        assert_eq!(summary.nights[0].duration_secs, 7 * 3600 + 30 * 60);
+
+        let excluded = classify_listens_for_sleep(&pool, off - 3_600_000, wake, &summary, false)
+            .await
+            .unwrap();
+        assert_eq!(excluded.len(), 1, "by default asleep listens are excluded");
+        assert_eq!(excluded[0].start_utc_ms, listen_times[0]);
+        assert!(!excluded[0].likely_asleep);
+
+        let all = classify_listens_for_sleep(&pool, off - 3_600_000, wake, &summary, true)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(!all[0].likely_asleep);
+        assert!(all[1].likely_asleep && all[2].likely_asleep && all[3].likely_asleep);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
     }
 }
