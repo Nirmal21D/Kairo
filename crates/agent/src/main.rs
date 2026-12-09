@@ -105,6 +105,10 @@ struct Cli {
     /// Maximum seconds without keyboard/mouse input during which audio playback can suppress idle when opted in.
     #[arg(long, env = "TELEMETRY_MAX_AUDIO_IDLE_SECS", default_value_t = 1800)]
     max_audio_idle_secs: u64,
+
+    /// Localhost bind address for optional MV3 browser-domain-hint POSTs (set to "off" to disable).
+    #[arg(long, env = "TELEMETRY_BROWSER_HINT_ADDR", default_value = "127.0.0.1:47821")]
+    browser_hint_addr: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -292,6 +296,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let mut tracker = ActivityTracker::new(sampler_cfg);
     let mut collector = MetricsCollector::new();
+    let browser_hint = Arc::new(BrowserHintState::default());
+    if !cli.dry_run && !cli.browser_hint_addr.eq_ignore_ascii_case("off") {
+        spawn_browser_hint_listener(cli.browser_hint_addr.clone(), Arc::clone(&browser_hint));
+    }
 
     let (now_ms, tz_secs) = local_now();
     let uptime_ms = os_uptime_ms();
@@ -407,15 +415,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     let (active_app, idle_ms, is_locked) = sample_windows_activity();
                     let metrics = collector.collect();
-                    batch.extend(tracker.on_tick(TickInput {
-                        now_wall_ms: now_ms,
-                        tz_offset_secs: tz_secs,
-                        mono_elapsed_ms,
-                        active_app,
-                        idle_ms,
-                        is_locked,
-                        metrics,
-                    }));
+                    let domain_hint = browser_hint.current_if_fresh(now_ms, 15_000);
+                    batch.extend(tracker.on_tick_with_domain(
+                        TickInput {
+                            now_wall_ms: now_ms,
+                            tz_offset_secs: tz_secs,
+                            mono_elapsed_ms,
+                            active_app,
+                            idle_ms,
+                            is_locked,
+                            metrics,
+                        },
+                        domain_hint.as_deref(),
+                    ));
                     batch
                 };
 
@@ -555,6 +567,113 @@ impl IgnoreAppsWatcher {
         }
         Some(merged)
     }
+}
+
+#[derive(Default)]
+struct BrowserHintState {
+    latest: Mutex<Option<(String, i64)>>,
+}
+
+impl BrowserHintState {
+    fn update(&self, domain_or_clear: Option<String>, now_ms: i64) {
+        let mut guard = self.latest.lock().unwrap();
+        *guard = domain_or_clear.map(|d| (d, now_ms));
+    }
+
+    fn current_if_fresh(&self, now_ms: i64, max_age_ms: i64) -> Option<String> {
+        let guard = self.latest.lock().unwrap();
+        let (ref domain, ts) = *guard.as_ref()?;
+        if now_ms.saturating_sub(ts) <= max_age_ms {
+            Some(domain.clone())
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BrowserHintPayload {
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    incognito: bool,
+}
+
+fn sanitize_browser_domain(raw: &str) -> Result<String, &'static str> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 253 {
+        return Err("domain must be 1..=253 chars");
+    }
+    if clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains('?')
+        || clean.contains('=')
+        || clean.contains(':')
+        || clean.chars().any(char::is_whitespace)
+    {
+        return Err("domain must be hostname-only without scheme, path, query, or whitespace");
+    }
+    Ok(clean)
+}
+
+fn parse_browser_hint_json(body: &str) -> Result<Option<String>, &'static str> {
+    let payload: BrowserHintPayload =
+        serde_json::from_str(body).map_err(|_| "invalid browser hint json")?;
+    if payload.incognito {
+        return Ok(None);
+    }
+    match payload.domain {
+        Some(raw) => sanitize_browser_domain(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn spawn_browser_hint_listener(addr: String, state: Arc<BrowserHintState>) {
+    tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => {
+                tracing::info!(%addr, "listening for local browser domain hints");
+                l
+            }
+            Err(err) => {
+                tracing::warn!(%addr, error = %err, "failed to bind browser domain hint listener");
+                return;
+            }
+        };
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, resp_body) = if first_line.starts_with("POST /local-browser-hint ") {
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    match parse_browser_hint_json(body) {
+                        Ok(domain) => {
+                            let (now_ms, _) = local_now();
+                            st.update(domain, now_ms);
+                            ("200 OK", "{\"ok\":true}")
+                        }
+                        Err(msg) => ("400 Bad Request", msg),
+                    }
+                } else {
+                    ("404 Not Found", "{\"error\":\"not found\"}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
 }
 
 fn push_unique_exe(target: &mut Vec<String>, raw: &str) {
@@ -718,5 +837,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_hint_parser_validates_hostname_and_clears_on_incognito() {
+        assert_eq!(
+            parse_browser_hint_json(r#"{"domain":"GitHub.com","incognito":false}"#),
+            Ok(Some("github.com".to_owned()))
+        );
+        assert_eq!(
+            parse_browser_hint_json(r#"{"domain":"secret.com","incognito":true}"#),
+            Ok(None)
+        );
+        assert!(
+            parse_browser_hint_json(r#"{"domain":"https://github.com/user/repo","incognito":false}"#)
+                .is_err()
+        );
+        assert!(
+            parse_browser_hint_json(r#"{"domain":"github.com?q=1","incognito":false}"#).is_err()
+        );
     }
 }

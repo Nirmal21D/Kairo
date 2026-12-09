@@ -60,6 +60,10 @@ pub struct SystemSnapshot {
     pub on_ac_power: Option<bool>,
     pub audio_playing: bool,
     pub mic_in_use: bool,
+    pub gpu_pct: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub docked: bool,
+    pub audio_app: Option<String>,
 }
 
 /// How ignored applications should be handled by the collector.
@@ -176,6 +180,8 @@ struct OpenSession {
     input_active_ms: i64,
     audio_active: bool,
     mic_active: bool,
+    audio_app: Option<String>,
+    domain: Option<String>,
 }
 
 /// Deterministic state machine for Option A sampling:
@@ -368,7 +374,18 @@ impl ActivityTracker {
     }
 
     /// Advances the tracker by one sampling tick and returns events to enqueue.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_tick(&mut self, input: TickInput) -> Vec<PendingEvent> {
+        self.on_tick_with_domain(input, None)
+    }
+
+    /// Advances the tracker by one sampling tick, attaching an optional sanitized browser domain
+    /// when the foreground app is a known browser.
+    pub fn on_tick_with_domain(
+        &mut self,
+        input: TickInput,
+        browser_domain: Option<&str>,
+    ) -> Vec<PendingEvent> {
         let mut out = Vec::new();
 
         // Wait briefly if a tick wakes up right before PBT_APMRESUMEAUTOMATIC arrives so
@@ -433,11 +450,21 @@ impl ActivityTracker {
             }
         }
 
-        // Apply configured ignore list consistently to active_app and system top_processes.
+        // Apply configured ignore list consistently to active_app, audio_app, and system top_processes.
         let effective_app = input
             .active_app
             .as_deref()
             .and_then(|name| filter_app_name(name, &self.cfg.ignored_apps, self.cfg.ignore_mode));
+        let effective_audio_app = input
+            .metrics
+            .audio_app
+            .as_deref()
+            .and_then(|name| filter_app_name(name, &self.cfg.ignored_apps, self.cfg.ignore_mode));
+        let effective_domain = effective_app
+            .as_deref()
+            .filter(|app| is_browser_exe(app))
+            .and(browser_domain)
+            .map(str::to_owned);
 
         // 2. Handle workstation lock, display-off, or idle threshold.
         //    - Active mic (`mic_in_use`) keeps a call session alive;
@@ -462,12 +489,15 @@ impl ActivityTracker {
         } else {
             // Active, unlocked user session.
             match (self.open_session.as_mut(), effective_app.as_deref()) {
-                (Some(sess), Some(app)) if sess.app == app => {
+                (Some(sess), Some(app)) if sess.app == app && sess.domain == effective_domain => {
                     if input_this_tick {
                         sess.input_active_ms += input.mono_elapsed_ms.clamp(0, 15_000);
                     }
                     sess.audio_active |= input.metrics.audio_playing;
                     sess.mic_active |= input.metrics.mic_in_use;
+                    if sess.audio_app.is_none() {
+                        sess.audio_app = effective_audio_app.clone();
+                    }
                     if input.now_wall_ms.saturating_sub(sess.start_utc_ms)
                         >= self.cfg.flush_interval_ms
                     {
@@ -477,6 +507,7 @@ impl ActivityTracker {
                         sess.input_active_ms = 0;
                         sess.audio_active = input.metrics.audio_playing;
                         sess.mic_active = input.metrics.mic_in_use;
+                        sess.audio_app = effective_audio_app.clone();
                     }
                 }
                 (Some(_), Some(new_app)) => {
@@ -494,6 +525,8 @@ impl ActivityTracker {
                         },
                         audio_active: input.metrics.audio_playing,
                         mic_active: input.metrics.mic_in_use,
+                        audio_app: effective_audio_app.clone(),
+                        domain: effective_domain.clone(),
                     });
                 }
                 (Some(_), None) => {
@@ -513,6 +546,8 @@ impl ActivityTracker {
                         },
                         audio_active: input.metrics.audio_playing,
                         mic_active: input.metrics.mic_in_use,
+                        audio_app: effective_audio_app.clone(),
+                        domain: effective_domain.clone(),
                     });
                 }
                 (None, None) => {}
@@ -562,11 +597,18 @@ impl ActivityTracker {
                 &self.cfg.ignored_apps,
                 self.cfg.ignore_mode,
             );
+            let slowdown_reason = if is_slowdown {
+                classify_slowdown_reason(&input.metrics, &self.cfg)
+            } else {
+                None
+            };
             out.push(build_system_sample(
                 input.now_wall_ms,
                 input.tz_offset_secs,
                 &input.metrics,
                 is_slowdown,
+                slowdown_reason,
+                effective_audio_app.as_deref(),
                 include_procs,
                 sanitized_procs.as_deref(),
             ));
@@ -650,6 +692,12 @@ fn build_app_focus(sess: &OpenSession, end_utc_ms: i64, closed_reason: &str) -> 
     if sess.mic_active {
         metadata.insert("mic_active".to_owned(), json!(true));
     }
+    if let Some(ref audio_app) = sess.audio_app {
+        metadata.insert("audio_app".to_owned(), json!(audio_app));
+    }
+    if let Some(ref domain) = sess.domain {
+        metadata.insert("domain".to_owned(), json!(domain));
+    }
 
     PendingEvent {
         source: "laptop".to_owned(),
@@ -698,11 +746,49 @@ fn sanitize_top_processes(
     Some(out)
 }
 
+pub fn classify_slowdown_reason(
+    metrics: &SystemSnapshot,
+    cfg: &SamplerConfig,
+) -> Option<&'static str> {
+    let ram_pct = if metrics.ram_total_mb > 0.0 {
+        (metrics.ram_used_mb / metrics.ram_total_mb) * 100.0
+    } else {
+        0.0
+    };
+    if metrics.temp_c.is_some_and(|t| t >= cfg.slowdown_temp_c)
+        || metrics.gpu_temp_c.is_some_and(|t| t >= cfg.slowdown_temp_c)
+    {
+        return Some("temp");
+    }
+    if ram_pct >= cfg.slowdown_ram_pct {
+        return Some("ram");
+    }
+    if metrics.cpu_pct >= cfg.slowdown_cpu_pct {
+        return Some("cpu");
+    }
+    if metrics.gpu_pct.is_some_and(|g| g >= 95.0) {
+        return Some("gpu");
+    }
+    if metrics.disk_read_kb_s + metrics.disk_write_kb_s >= 50_000.0 {
+        return Some("disk");
+    }
+    None
+}
+
+pub fn is_browser_exe(exe: &str) -> bool {
+    matches!(
+        exe.trim().to_ascii_lowercase().as_str(),
+        "brave.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "vivaldi.exe" | "opera.exe"
+    )
+}
+
 fn build_system_sample(
     now_wall_ms: i64,
     tz_offset_secs: i32,
     metrics: &SystemSnapshot,
     slowdown: bool,
+    slowdown_reason: Option<&'static str>,
+    audio_app: Option<&str>,
     include_procs: bool,
     procs_override: Option<&[TopProcess]>,
 ) -> PendingEvent {
@@ -721,7 +807,19 @@ fn build_system_sample(
     if let Some(temp) = metrics.temp_c {
         metadata.insert("temp_c".to_owned(), json!(round2(temp)));
     }
+    if let Some(gpu_pct) = metrics.gpu_pct {
+        metadata.insert("gpu_pct".to_owned(), json!(round2(gpu_pct)));
+    }
+    if let Some(gpu_temp) = metrics.gpu_temp_c {
+        metadata.insert("gpu_temp_c".to_owned(), json!(round2(gpu_temp)));
+    }
     metadata.insert("slowdown".to_owned(), json!(slowdown));
+    if let Some(reason) = slowdown_reason {
+        metadata.insert("slowdown_reason".to_owned(), json!(reason));
+    }
+    if metrics.docked {
+        metadata.insert("docked".to_owned(), json!(true));
+    }
     metadata.insert("agent_cpu_pct".to_owned(), json!(round2(metrics.agent_cpu_pct)));
     metadata.insert("agent_ram_mb".to_owned(), json!(round2(metrics.agent_ram_mb)));
     metadata.insert("net_rx_kb_s".to_owned(), json!(round2(metrics.net_rx_kb_s)));
@@ -740,6 +838,9 @@ fn build_system_sample(
     }
     if metrics.mic_in_use {
         metadata.insert("mic_in_use".to_owned(), json!(true));
+    }
+    if let Some(app) = audio_app {
+        metadata.insert("audio_app".to_owned(), json!(app));
     }
 
     let top_procs = procs_override.unwrap_or(&metrics.top_processes);
@@ -1473,5 +1574,73 @@ mod tests {
             metrics: mic_metrics,
         });
         assert!(!blocked_idle.iter().any(|e| e.kind == "app_focus"));
+    }
+
+    #[test]
+    fn phase4_slowdown_reason_audio_privacy_and_browser_domain() {
+        let cfg = SamplerConfig::default();
+        let mut temp_m = base_metrics(90.0);
+        temp_m.temp_c = Some(88.0);
+        assert_eq!(classify_slowdown_reason(&temp_m, &cfg), Some("temp"));
+
+        let mut cpu_m = base_metrics(92.0);
+        cpu_m.gpu_pct = Some(99.0);
+        assert_eq!(classify_slowdown_reason(&cpu_m, &cfg), Some("cpu"));
+
+        let mut gpu_m = base_metrics(25.0);
+        gpu_m.gpu_pct = Some(97.0);
+        assert_eq!(classify_slowdown_reason(&gpu_m, &cfg), Some("gpu"));
+
+        // Privacy rule applies to audio_app and domain only attaches to browser exes.
+        let mut tracker = ActivityTracker::new(SamplerConfig {
+            ignored_apps: vec!["spotify.exe".to_owned()],
+            ignore_mode: IgnoreMode::Private,
+            ..SamplerConfig::default()
+        });
+        let mut m = base_metrics(15.0);
+        m.audio_playing = true;
+        m.audio_app = Some("spotify.exe".to_owned());
+        m.docked = true;
+        m.gpu_pct = Some(12.5);
+        m.gpu_temp_c = Some(51.0);
+
+        let ev1 = tracker.on_tick_with_domain(
+            TickInput {
+                now_wall_ms: 10_000,
+                tz_offset_secs: 19800,
+                mono_elapsed_ms: 5_000,
+                active_app: Some("brave.exe".to_owned()),
+                idle_ms: 0,
+                is_locked: false,
+                metrics: m.clone(),
+            },
+            Some("github.com"),
+        );
+        let sys = ev1.iter().find(|e| e.kind == "system_sample").unwrap();
+        assert_eq!(sys.metadata["audio_app"], "(private)");
+        assert_eq!(sys.metadata["docked"], true);
+        assert_eq!(sys.metadata["gpu_pct"], 12.5);
+
+        let ev2 = tracker.on_tick_with_domain(
+            TickInput {
+                now_wall_ms: 20_000,
+                tz_offset_secs: 19800,
+                mono_elapsed_ms: 5_000,
+                active_app: Some("code.exe".to_owned()),
+                idle_ms: 0,
+                is_locked: false,
+                metrics: m,
+            },
+            Some("github.com"),
+        );
+        let brave_focus = ev2.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(brave_focus.metadata["app"], "brave.exe");
+        assert_eq!(brave_focus.metadata["domain"], "github.com");
+        assert_eq!(brave_focus.metadata["audio_app"], "(private)");
+
+        let ev3 = tracker.flush_shutdown(30_000, 19800);
+        let code_focus = ev3.iter().find(|e| e.kind == "app_focus").unwrap();
+        assert_eq!(code_focus.metadata["app"], "code.exe");
+        assert!(code_focus.metadata.get("domain").is_none());
     }
 }

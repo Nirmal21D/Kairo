@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use sysinfo::{Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use time::OffsetDateTime;
@@ -30,6 +33,7 @@ pub struct MetricsCollector {
     disks: Disks,
     networks: Networks,
     self_pid: Option<Pid>,
+    nvml: NvmlProbe,
     last_disk_read_bytes: u64,
     last_disk_write_bytes: u64,
     last_net_rx_bytes: u64,
@@ -45,6 +49,7 @@ impl MetricsCollector {
         let disks = Disks::new_with_refreshed_list();
         let networks = Networks::new_with_refreshed_list();
         let self_pid = sysinfo::get_current_pid().ok();
+        let nvml = NvmlProbe::load();
 
         Self {
             sys,
@@ -52,6 +57,7 @@ impl MetricsCollector {
             disks,
             networks,
             self_pid,
+            nvml,
             last_disk_read_bytes: 0,
             last_disk_write_bytes: 0,
             last_net_rx_bytes: 0,
@@ -101,6 +107,7 @@ impl MetricsCollector {
         let mut total_write = 0u64;
         let mut procs: Vec<TopProcess> = Vec::new();
         let mut running_exes: HashSet<String> = HashSet::new();
+        let mut pid_to_exe: HashMap<u32, String> = HashMap::new();
         let mut agent_cpu_pct = 0.0;
         let mut agent_ram_mb = 0.0;
 
@@ -121,6 +128,7 @@ impl MetricsCollector {
             let clean_name = sanitize_exe_name(&raw_name);
             if !clean_name.is_empty() {
                 running_exes.insert(clean_name.to_ascii_lowercase());
+                pid_to_exe.insert(pid.as_u32(), clean_name.clone());
                 procs.push(TopProcess {
                     name: clean_name,
                     cpu_pct: norm_cpu,
@@ -189,8 +197,10 @@ impl MetricsCollector {
             .map(|d| (d.available_space() as f64 / d.total_space() as f64) * 100.0);
 
         let (battery_pct, on_ac_power) = sample_power_status();
-        let audio_playing = is_audio_playing();
+        let (audio_playing, audio_app) = probe_audio_session(&pid_to_exe);
         let mic_in_use = is_mic_in_use(&running_exes);
+        let docked = is_multi_monitor_docked();
+        let (gpu_pct, gpu_temp_c) = self.nvml.sample();
 
         SystemSnapshot {
             cpu_pct,
@@ -209,6 +219,10 @@ impl MetricsCollector {
             on_ac_power,
             audio_playing,
             mic_in_use,
+            gpu_pct,
+            gpu_temp_c,
+            docked,
+            audio_app,
         }
     }
 }
@@ -397,7 +411,150 @@ fn is_mic_in_use(_running_exes: &HashSet<String>) -> bool {
 }
 
 #[cfg(windows)]
-fn is_audio_playing() -> bool {
+fn is_multi_monitor_docked() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    unsafe { GetSystemMetrics(SM_CMONITORS) > 1 }
+}
+
+#[cfg(not(windows))]
+fn is_multi_monitor_docked() -> bool {
+    false
+}
+
+#[cfg(windows)]
+struct NvmlProbe {
+    module: windows_sys::Win32::Foundation::HMODULE,
+    device: *mut std::ffi::c_void,
+    fn_util: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32>,
+    fn_temp: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> i32>,
+    fn_shutdown: Option<unsafe extern "C" fn() -> i32>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for NvmlProbe {}
+
+#[cfg(windows)]
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[cfg(windows)]
+impl NvmlProbe {
+    fn load() -> Self {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let wide: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Self::empty();
+        }
+        unsafe {
+            let p_init = GetProcAddress(module, c"nvmlInit_v2".as_ptr() as *const u8);
+            let p_handle = GetProcAddress(module, c"nvmlDeviceGetHandleByIndex_v2".as_ptr() as *const u8);
+            let p_util = GetProcAddress(module, c"nvmlDeviceGetUtilizationRates".as_ptr() as *const u8);
+            let p_temp = GetProcAddress(module, c"nvmlDeviceGetTemperature".as_ptr() as *const u8);
+            let p_shut = GetProcAddress(module, c"nvmlShutdown".as_ptr() as *const u8);
+
+            let (Some(f_init), Some(f_handle)) = (p_init, p_handle) else {
+                FreeLibrary(module);
+                return Self::empty();
+            };
+
+            let nvml_init: unsafe extern "C" fn() -> i32 = std::mem::transmute(f_init);
+            let nvml_get_handle: unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32 =
+                std::mem::transmute(f_handle);
+            let fn_shutdown: Option<unsafe extern "C" fn() -> i32> =
+                p_shut.map(|p| std::mem::transmute(p));
+
+            if nvml_init() != 0 {
+                FreeLibrary(module);
+                return Self::empty();
+            }
+            let mut device = std::ptr::null_mut();
+            if nvml_get_handle(0, &mut device) != 0 || device.is_null() {
+                if let Some(s) = fn_shutdown {
+                    s();
+                }
+                FreeLibrary(module);
+                return Self::empty();
+            }
+
+            Self {
+                module,
+                device,
+                fn_util: p_util.map(|p| std::mem::transmute(p)),
+                fn_temp: p_temp.map(|p| std::mem::transmute(p)),
+                fn_shutdown,
+            }
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            module: std::ptr::null_mut(),
+            device: std::ptr::null_mut(),
+            fn_util: None,
+            fn_temp: None,
+            fn_shutdown: None,
+        }
+    }
+
+    fn sample(&self) -> (Option<f64>, Option<f64>) {
+        if self.device.is_null() {
+            return (None, None);
+        }
+        let util = self.fn_util.and_then(|f| {
+            let mut u = NvmlUtilization { gpu: 0, memory: 0 };
+            if unsafe { f(self.device, &mut u) } == 0 {
+                Some(f64::from(u.gpu))
+            } else {
+                None
+            }
+        });
+        // NVML_TEMPERATURE_GPU = 0
+        let temp = self.fn_temp.and_then(|f| {
+            let mut t = 0u32;
+            if unsafe { f(self.device, 0, &mut t) } == 0 && t > 0 {
+                Some(f64::from(t))
+            } else {
+                None
+            }
+        });
+        (util, temp)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NvmlProbe {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                if let Some(s) = self.fn_shutdown {
+                    s();
+                }
+                windows_sys::Win32::Foundation::FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct NvmlProbe;
+
+#[cfg(not(windows))]
+impl NvmlProbe {
+    fn load() -> Self {
+        Self
+    }
+    fn sample(&self) -> (Option<f64>, Option<f64>) {
+        (None, None)
+    }
+}
+
+#[cfg(windows)]
+fn probe_audio_session(pid_to_exe: &HashMap<u32, String>) -> (bool, Option<String>) {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows_sys::Win32::System::Com::{
@@ -423,6 +580,18 @@ fn is_audio_playing() -> bool {
         data3: 0x4B5B,
         data4: [0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64],
     };
+    const IID_IAUDIO_SESSION_MANAGER2: GUID = GUID {
+        data1: 0x77AA_99A0,
+        data2: 0x1BD6,
+        data3: 0x484F,
+        data4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
+    };
+    const IID_IAUDIO_SESSION_CONTROL2: GUID = GUID {
+        data1: 0xBFB7_FF88,
+        data2: 0x7239,
+        data3: 0x4FC9,
+        data4: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D],
+    };
 
     #[repr(C)]
     struct RawComObj {
@@ -440,11 +609,28 @@ fn is_audio_playing() -> bool {
         }
     }
 
+    unsafe fn query_interface(ptr: *mut c_void, iid: &GUID) -> *mut c_void {
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let mut out: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let vtbl = (*(ptr as *const RawComObj)).vtable;
+            let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(0));
+            if qi(ptr, iid, &mut out) >= 0 {
+                out
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
     unsafe {
         let hr_init = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
         if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
-            return false;
+            return (false, None);
         }
 
         let mut enumerator: *mut c_void = std::ptr::null_mut();
@@ -459,7 +645,7 @@ fn is_audio_playing() -> bool {
             if should_uninit {
                 CoUninitialize();
             }
-            return false;
+            return (false, None);
         }
 
         let mut device: *mut c_void = std::ptr::null_mut();
@@ -474,10 +660,9 @@ fn is_audio_playing() -> bool {
             if should_uninit {
                 CoUninitialize();
             }
-            return false;
+            return (false, None);
         }
 
-        let mut meter: *mut c_void = std::ptr::null_mut();
         let vtbl_dev = (*(device as *const RawComObj)).vtable;
         let activate: unsafe extern "system" fn(
             *mut c_void,
@@ -486,17 +671,19 @@ fn is_audio_playing() -> bool {
             *mut c_void,
             *mut *mut c_void,
         ) -> HRESULT = std::mem::transmute(*vtbl_dev.add(3));
-        let hr_act = activate(
+
+        // 1) Device-level peak meter
+        let mut playing = false;
+        let mut meter: *mut c_void = std::ptr::null_mut();
+        if activate(
             device,
             &IID_IAUDIO_METER_INFORMATION,
             CLSCTX_ALL,
             std::ptr::null_mut(),
             &mut meter,
-        );
-        release_com(device);
-
-        let mut playing = false;
-        if hr_act >= 0 && !meter.is_null() {
+        ) >= 0
+            && !meter.is_null()
+        {
             let mut peak: f32 = 0.0;
             let vtbl_meter = (*(meter as *const RawComObj)).vtable;
             let get_peak: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT =
@@ -507,16 +694,83 @@ fn is_audio_playing() -> bool {
             release_com(meter);
         }
 
+        // 2) Per-session audio attribution via IAudioSessionManager2
+        let mut best_peak: f32 = 0.0005;
+        let mut audio_app: Option<String> = None;
+        let mut mgr2: *mut c_void = std::ptr::null_mut();
+        if playing
+            && activate(
+                device,
+                &IID_IAUDIO_SESSION_MANAGER2,
+                CLSCTX_ALL,
+                std::ptr::null_mut(),
+                &mut mgr2,
+            ) >= 0
+            && !mgr2.is_null()
+        {
+            let mut sess_enum: *mut c_void = std::ptr::null_mut();
+            let vtbl_mgr2 = (*(mgr2 as *const RawComObj)).vtable;
+            // IAudioSessionManager2::GetSessionEnumerator is slot 5 (IUnknown 0..2, AudioSessionMgr 3..4, Mgr2 5)
+            let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl_mgr2.add(5));
+            if get_enum(mgr2, &mut sess_enum) >= 0 && !sess_enum.is_null() {
+                let mut count: i32 = 0;
+                let vtbl_se = (*(sess_enum as *const RawComObj)).vtable;
+                let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                    std::mem::transmute(*vtbl_se.add(3));
+                let get_session: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+                    std::mem::transmute(*vtbl_se.add(4));
+                if get_count(sess_enum, &mut count) >= 0 {
+                    for idx in 0..count.min(64) {
+                        let mut ctrl: *mut c_void = std::ptr::null_mut();
+                        if get_session(sess_enum, idx, &mut ctrl) < 0 || ctrl.is_null() {
+                            continue;
+                        }
+                        let sess_meter = query_interface(ctrl, &IID_IAUDIO_METER_INFORMATION);
+                        let mut sess_peak: f32 = 0.0;
+                        if !sess_meter.is_null() {
+                            let vtbl_sm = (*(sess_meter as *const RawComObj)).vtable;
+                            let get_sp: unsafe extern "system" fn(*mut c_void, *mut f32) -> HRESULT =
+                                std::mem::transmute(*vtbl_sm.add(3));
+                            let _ = get_sp(sess_meter, &mut sess_peak);
+                            release_com(sess_meter);
+                        }
+                        if sess_peak > best_peak {
+                            let ctrl2 = query_interface(ctrl, &IID_IAUDIO_SESSION_CONTROL2);
+                            if !ctrl2.is_null() {
+                                let mut pid: u32 = 0;
+                                let vtbl_c2 = (*(ctrl2 as *const RawComObj)).vtable;
+                                // IAudioSessionControl2::GetProcessId is slot 14
+                                let get_pid: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                                    std::mem::transmute(*vtbl_c2.add(14));
+                                if get_pid(ctrl2, &mut pid) >= 0 && pid > 0 {
+                                    if let Some(exe) = pid_to_exe.get(&pid) {
+                                        best_peak = sess_peak;
+                                        audio_app = Some(exe.clone());
+                                    }
+                                }
+                                release_com(ctrl2);
+                            }
+                        }
+                        release_com(ctrl);
+                    }
+                }
+                release_com(sess_enum);
+            }
+            release_com(mgr2);
+        }
+
+        release_com(device);
         if should_uninit {
             CoUninitialize();
         }
-        playing
+        (playing, audio_app)
     }
 }
 
 #[cfg(not(windows))]
-fn is_audio_playing() -> bool {
-    false
+fn probe_audio_session(_pid_to_exe: &HashMap<u32, String>) -> (bool, Option<String>) {
+    (false, None)
 }
 
 fn sanitize_exe_name(raw: &str) -> String {
