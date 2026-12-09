@@ -226,6 +226,60 @@ pub enum SwimLane {
     Rest,
     Laptop,
     Phone,
+    Calendar,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlowdownCulprit {
+    pub utc_ms: i64,
+    pub reason: String,
+    pub cpu_pct: f64,
+    pub gpu_pct: Option<f64>,
+    pub top_proc: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HealthSummaryView {
+    pub distance_m: Option<f64>,
+    pub active_kcal: Option<f64>,
+    pub exercise_mins: Option<i64>,
+    pub exercise_type: Option<String>,
+    pub hc_sleep_mins: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CodeActivityView {
+    pub commits: i64,
+    pub prs_opened: i64,
+    pub prs_merged: i64,
+    pub repos_count: i64,
+}
+
+pub fn classify_browser_domain(domain: &str) -> &'static str {
+    let d = domain.trim().to_ascii_lowercase();
+    if d.contains("github.com")
+        || d.contains("gitlab.com")
+        || d.contains("docs.rs")
+        || d.contains("crates.io")
+        || d.contains("stackoverflow.com")
+        || d.contains("developer.")
+        || d == "localhost"
+        || d.starts_with("127.0.0.1")
+    {
+        "Dev / Docs"
+    } else if d.contains("youtube.com")
+        || d.contains("youtu.be")
+        || d.contains("reddit.com")
+        || d.contains("instagram.com")
+        || d.contains("x.com")
+        || d.contains("twitter.com")
+        || d.contains("twitch.tv")
+        || d.contains("netflix.com")
+    {
+        "Video / Social"
+    } else {
+        "Web"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +321,13 @@ pub struct DayInsights {
     pub swimlane: Vec<SwimlaneBlock>,
     pub listen_marks: Vec<(i64, String)>,
     pub cpu_sparkline: Vec<f64>,
+    pub gpu_sparkline: Vec<f64>,
+    pub gpu_latest: Option<(f64, Option<f64>)>,
+    pub laptop_docked: Option<bool>,
+    pub slowdown_culprits: Vec<SlowdownCulprit>,
+    pub browser_domains: Vec<AppDuration>,
+    pub health_summary: Option<HealthSummaryView>,
+    pub code_activity: Option<CodeActivityView>,
     pub ram_latest_mb: Option<(f64, f64)>,
     pub temp_latest_c: Option<f64>,
     pub agent_cpu_latest_pct: Option<f64>,
@@ -689,6 +750,10 @@ pub async fn get_day_insights_opts(
 
     let mut laptop_blocks: Vec<SwimlaneBlock> = Vec::new();
     let mut phone_blocks: Vec<SwimlaneBlock> = Vec::new();
+    let mut calendar_blocks: Vec<SwimlaneBlock> = Vec::new();
+    let mut browser_domain_ms: HashMap<(String, &'static str), i64> = HashMap::new();
+    let mut health_summary: Option<HealthSummaryView> = None;
+    let mut code_activity: Option<CodeActivityView> = None;
 
     for row in rows {
         let ev_off = UtcOffset::from_whole_seconds(row.tz_offset_secs).unwrap_or(offset);
@@ -714,6 +779,15 @@ pub async fn get_day_insights_opts(
                     let cat = classify_laptop_app(&app);
                     *laptop_cat_ms.entry(cat).or_insert(0) += cdur;
                     *laptop_app_ms.entry((app.clone(), cat)).or_insert(0) += cdur;
+                    if let Some(domain) = meta
+                        .as_ref()
+                        .and_then(|v| v.get("domain").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let dcat = classify_browser_domain(domain);
+                        *browser_domain_ms.entry((domain.to_owned(), dcat)).or_insert(0) += cdur;
+                    }
                     if let Some(inp) = meta
                         .as_ref()
                         .and_then(|v| v.get("input_active_secs").and_then(Value::as_i64))
@@ -801,6 +875,54 @@ pub async fn get_day_insights_opts(
                         .unwrap_or("Unknown")
                         .to_owned();
                     raw_day_listens.push((row.start_utc_ms, track, artist));
+                }
+            }
+            "calendar_block" => {
+                let clipped_s = row.start_utc_ms.max(day_start_utc_ms);
+                let clipped_e = row.end_utc_ms.min(day_end_utc_ms);
+                if clipped_e > clipped_s {
+                    let title = meta
+                        .as_ref()
+                        .and_then(|v| v.get("title").and_then(Value::as_str))
+                        .unwrap_or("Busy")
+                        .to_owned();
+                    calendar_blocks.push(SwimlaneBlock {
+                        lane: SwimLane::Calendar,
+                        start_utc_ms: clipped_s,
+                        end_utc_ms: clipped_e,
+                        category: "Calendar".to_owned(),
+                        label: title,
+                    });
+                }
+            }
+            "health_summary" => {
+                if row.start_utc_ms < day_end_utc_ms
+                    && row.end_utc_ms > day_start_utc_ms
+                    && let Some(m) = meta.as_ref()
+                {
+                    health_summary = Some(HealthSummaryView {
+                        distance_m: m.get("distance_m").and_then(Value::as_f64),
+                        active_kcal: m.get("active_kcal").and_then(Value::as_f64),
+                        exercise_mins: m.get("exercise_mins").and_then(Value::as_i64),
+                        exercise_type: m
+                            .get("exercise_type")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        hc_sleep_mins: m.get("hc_sleep_mins").and_then(Value::as_i64),
+                    });
+                }
+            }
+            "code_activity" => {
+                if row.start_utc_ms < day_end_utc_ms
+                    && row.end_utc_ms > day_start_utc_ms
+                    && let Some(m) = meta.as_ref()
+                {
+                    code_activity = Some(CodeActivityView {
+                        commits: m.get("commits").and_then(Value::as_i64).unwrap_or(0),
+                        prs_opened: m.get("prs_opened").and_then(Value::as_i64).unwrap_or(0),
+                        prs_merged: m.get("prs_merged").and_then(Value::as_i64).unwrap_or(0),
+                        repos_count: m.get("repos_count").and_then(Value::as_i64).unwrap_or(0),
+                    });
                 }
             }
             _ => {}
@@ -969,9 +1091,13 @@ pub async fn get_day_insights_opts(
     .await?;
 
     let mut cpu_buckets: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    let mut gpu_buckets: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
     let bucket_ms = 30 * 60_000i64;
     let mut ram_latest_mb: Option<(f64, f64)> = None;
     let mut temp_latest_c: Option<f64> = None;
+    let mut gpu_latest: Option<(f64, Option<f64>)> = None;
+    let mut laptop_docked: Option<bool> = None;
+    let mut slowdown_culprits: Vec<SlowdownCulprit> = Vec::new();
     let mut agent_cpu_latest_pct: Option<f64> = None;
     let mut agent_ram_latest_mb: Option<f64> = None;
     let mut top_processes: Vec<(String, f64, f64)> = Vec::new();
@@ -981,6 +1107,15 @@ pub async fn get_day_insights_opts(
             if let Some(cpu) = meta.get("cpu_pct").and_then(Value::as_f64) {
                 let b = (ts.saturating_sub(day_start_utc_ms)) / bucket_ms;
                 cpu_buckets.entry(b).or_default().push(cpu);
+            }
+            if let Some(gpu) = meta.get("gpu_pct").and_then(Value::as_f64) {
+                let b = (ts.saturating_sub(day_start_utc_ms)) / bucket_ms;
+                gpu_buckets.entry(b).or_default().push(gpu);
+                let gtemp = meta.get("gpu_temp_c").and_then(Value::as_f64);
+                gpu_latest = Some((gpu, gtemp));
+            }
+            if let Some(docked) = meta.get("docked").and_then(Value::as_bool) {
+                laptop_docked = Some(docked);
             }
             if let (Some(u), Some(tot)) = (
                 meta.get("ram_used_mb").and_then(Value::as_f64),
@@ -1003,17 +1138,52 @@ pub async fn get_day_insights_opts(
                     }
                 }
             }
+            if meta.get("slowdown").and_then(Value::as_bool) == Some(true) {
+                let reason = meta
+                    .get("slowdown_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("load")
+                    .to_owned();
+                let cpu_pct = meta.get("cpu_pct").and_then(Value::as_f64).unwrap_or(0.0);
+                let gpu_pct = meta.get("gpu_pct").and_then(Value::as_f64);
+                let top_proc = top_processes.first().map(|p| p.0.clone());
+                slowdown_culprits.push(SlowdownCulprit {
+                    utc_ms: ts,
+                    reason,
+                    cpu_pct,
+                    gpu_pct,
+                    top_proc,
+                });
+            }
         }
     }
+    slowdown_culprits.reverse();
+    slowdown_culprits.truncate(10);
     let cpu_sparkline: Vec<f64> = cpu_buckets
         .into_values()
         .map(|vals| vals.iter().sum::<f64>() / vals.len().max(1) as f64)
         .collect();
+    let gpu_sparkline: Vec<f64> = gpu_buckets
+        .into_values()
+        .map(|vals| vals.iter().sum::<f64>() / vals.len().max(1) as f64)
+        .collect();
+
+    let mut browser_domains: Vec<AppDuration> = browser_domain_ms
+        .into_iter()
+        .map(|((name, category), ms)| AppDuration {
+            name,
+            category: category.to_owned(),
+            duration_secs: ms / 1000,
+        })
+        .collect();
+    browser_domains.sort_by(|a, b| b.duration_secs.cmp(&a.duration_secs));
+    browser_domains.truncate(8);
 
     let mut swimlane = Vec::new();
     swimlane.extend(merge_swimlane_blocks(rest_blocks, 60_000));
     swimlane.extend(merge_swimlane_blocks(laptop_blocks, 30_000));
     swimlane.extend(merge_swimlane_blocks(phone_blocks, 30_000));
+    swimlane.extend(merge_swimlane_blocks(calendar_blocks, 0));
 
     let sleep_secs = *sleep_secs_by_day.get(&target_day_str).unwrap_or(&0);
 
@@ -1046,6 +1216,13 @@ pub async fn get_day_insights_opts(
         swimlane,
         listen_marks,
         cpu_sparkline,
+        gpu_sparkline,
+        gpu_latest,
+        laptop_docked,
+        slowdown_culprits,
+        browser_domains,
+        health_summary,
+        code_activity,
         ram_latest_mb,
         temp_latest_c,
         agent_cpu_latest_pct,

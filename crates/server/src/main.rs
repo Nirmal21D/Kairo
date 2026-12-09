@@ -1,11 +1,13 @@
 mod analytics;
 mod api;
+mod calendar;
 mod charts;
 mod coverage;
 mod dashboard;
 mod db;
 mod devices;
 mod doomscroll;
+mod github;
 mod ingest;
 mod listenbrainz;
 mod purge;
@@ -760,6 +762,32 @@ async fn run_server(
         Err(err) => return Err(err.into()),
     };
 
+    let github_handle = match github::GitHubConfig::from_env() {
+        Ok(Some(gh_cfg)) => Some(github::spawn_poller(
+            pool.clone(),
+            gh_cfg,
+            shutdown_rx.clone(),
+        )),
+        Ok(None) => {
+            tracing::info!("GITHUB_USER not set; GitHub poller disabled");
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let calendar_handle = match calendar::CalendarConfig::from_env() {
+        Ok(Some(cal_cfg)) => Some(calendar::spawn_poller(
+            pool.clone(),
+            cal_cfg,
+            shutdown_rx.clone(),
+        )),
+        Ok(None) => {
+            tracing::info!("GCAL_ICS_URL not set; Calendar poller disabled");
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+
     let rollup_handle = rollups::spawn_periodic_rollups(pool.clone(), shutdown_rx.clone());
 
     let app = build_router(pool);
@@ -777,6 +805,16 @@ async fn run_server(
     if let Some(handle) = poller_handle {
         if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
             tracing::warn!("ListenBrainz poller did not stop within 2s; exiting anyway");
+        }
+    }
+    if let Some(handle) = github_handle {
+        if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
+            tracing::warn!("GitHub poller did not stop within 2s; exiting anyway");
+        }
+    }
+    if let Some(handle) = calendar_handle {
+        if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
+            tracing::warn!("Calendar poller did not stop within 2s; exiting anyway");
         }
     }
 

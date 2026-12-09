@@ -204,11 +204,17 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
         label_w + frac * plot_w
     };
 
+    let has_calendar = insights.swimlane.iter().any(|b| b.lane == SwimLane::Calendar);
+    let svg_h = if has_calendar { 166.0 } else { 134.0 };
+    let grid_bottom = if has_calendar { 140.0 } else { 108.0 };
+    let hour_y = if has_calendar { 157.0 } else { 125.0 };
+
     let lane_y = |lane: SwimLane| -> f64 {
         match lane {
             SwimLane::Rest => 18.0,
             SwimLane::Laptop => 50.0,
             SwimLane::Phone => 82.0,
+            SwimLane::Calendar => 114.0,
         }
     };
 
@@ -238,13 +244,13 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
             }
 
             div class="swimlane-scroll" {
-                svg class="swim-svg" viewBox=(format!("0 0 {total_w:.0} 134")) role="img" aria-label="24-hour cross-device timeline" {
+                svg class="swim-svg" viewBox=(format!("0 0 {total_w:.0} {svg_h:.0}")) role="img" aria-label="24-hour cross-device timeline" {
                     // Hour gridlines (every 4 hours)
                     @for hr in [0_i64, 4, 8, 12, 16, 20, 24] {
                         @let gx = label_w + ((hr as f64 / 24.0) * plot_w);
-                        line x1=(format!("{gx:.1}")) y1="12" x2=(format!("{gx:.1}")) y2="108"
+                        line x1=(format!("{gx:.1}")) y1="12" x2=(format!("{gx:.1}")) y2=(format!("{grid_bottom:.0}"))
                              stroke="#202938" stroke-width="1" stroke-dasharray="2 3" {}
-                        text x=(format!("{gx:.1}")) y="125" text-anchor="middle" fill="#6f7c91" font-size="9.5" {
+                        text x=(format!("{gx:.1}")) y=(format!("{hour_y:.0}")) text-anchor="middle" fill="#6f7c91" font-size="9.5" {
                             (format!("{hr:02}:00"))
                         }
                     }
@@ -253,6 +259,11 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                     @for (name, y) in [("Rest", 18.0), ("Laptop", 50.0), ("Phone", 82.0)] {
                         text x="6" y=(format!("{:.1}", y + 14.0)) fill="#93a1b5" font-size="10.5" font-weight="600" { (name) }
                         rect x=(format!("{label_w:.1}")) y=(format!("{y:.1}"))
+                             width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#131924" stroke="#1e2736" stroke-width="1" {}
+                    }
+                    @if has_calendar {
+                        text x="6" y="128.0" fill="#93a1b5" font-size="10.5" font-weight="600" { "Calendar" }
+                        rect x=(format!("{label_w:.1}")) y="114.0"
                              width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#131924" stroke="#1e2736" stroke-width="1" {}
                     }
 
@@ -268,6 +279,7 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                             SwimLane::Rest => if blk.category == "Sleep" { "#818cf8" } else { "#475569" },
                             SwimLane::Laptop => color_for_category(&blk.category, "#7dd3fc"),
                             SwimLane::Phone => if is_doom { "#f59e0b" } else { "#b794f4" },
+                            SwimLane::Calendar => "#34d399",
                         };
                         @let opacity = if blk.lane == SwimLane::Rest && blk.category != "Sleep" { "0.45" } else { "0.92" };
                         @let t1 = format_local_time(blk.start_utc_ms, insights.tz_offset_secs);

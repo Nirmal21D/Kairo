@@ -527,6 +527,43 @@ pub async fn compute_cross_signal_analytics_with_sleep_opts(
             low_late_sleeps.push(slp);
         }
     }
+    let mut well_rested_focus = Vec::new();
+    let mut short_rest_focus = Vec::new();
+    for (wake_d, &slp_s) in &sleep_secs_by_day {
+        if slp_s <= 0 {
+            continue;
+        }
+        let f_s = focus_ms_by_day.get(wake_d).copied().unwrap_or(0) / 1000;
+        if slp_s >= 7 * 3600 {
+            well_rested_focus.push(f_s);
+        } else {
+            short_rest_focus.push(f_s);
+        }
+    }
+    if well_rested_focus.len() >= 2 && short_rest_focus.len() >= 2 {
+        let avg_well = well_rested_focus.iter().sum::<i64>() / well_rested_focus.len() as i64;
+        let avg_short = short_rest_focus.iter().sum::<i64>() / short_rest_focus.len() as i64;
+        insights.push(AnalyticsInsight {
+            id: "sleep_focus_correlation".to_owned(),
+            headline: format!(
+                "7h+ sleep days avg {} focus vs {} after <7h",
+                format_duration(avg_well * 1000),
+                format_duration(avg_short * 1000)
+            ),
+            detail: format!(
+                "Across {} well-rested vs {} shorter-sleep days over {}d.",
+                well_rested_focus.len(),
+                short_rest_focus.len(),
+                window_days
+            ),
+            tone: if avg_well > avg_short + 1800 {
+                "positive".to_owned()
+            } else {
+                "neutral".to_owned()
+            },
+        });
+    }
+
     if high_late_sleeps.len() >= 2 && low_late_sleeps.len() >= 2 {
         let avg_hi = high_late_sleeps.iter().sum::<i64>() / high_late_sleeps.len() as i64;
         let avg_lo = low_late_sleeps.iter().sum::<i64>() / low_late_sleeps.len() as i64;

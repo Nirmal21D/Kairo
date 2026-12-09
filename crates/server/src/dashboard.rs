@@ -978,6 +978,52 @@ fn render_overview_tab(
             }
         }
 
+        @if !insights.browser_domains.is_empty() || insights.code_activity.is_some() || insights.health_summary.is_some() {
+            div class="two-col" {
+                @if !insights.browser_domains.is_empty() {
+                    section class="card" {
+                        div class="section-head" {
+                            span class="section-title" { "Top Browser Domains" }
+                            span class="pill pill-sky" { "Hostname only" }
+                        }
+                        (render_app_bars(&insights.browser_domains, "#7dd3fc"))
+                    }
+                }
+                @if insights.code_activity.is_some() || insights.health_summary.is_some() {
+                    section class="card" {
+                        div class="section-head" {
+                            span class="section-title" { "Code & Health Summary" }
+                            span class="pill pill-teal" { "Connectors" }
+                        }
+                        @if let Some(ca) = &insights.code_activity {
+                            div class="doom-session" {
+                                strong { "GitHub" }
+                                div class="cov-meta" {
+                                    (ca.commits) " commits · " (ca.prs_opened) " PRs opened · "
+                                    (ca.prs_merged) " merged · " (ca.repos_count) " repos"
+                                }
+                            }
+                        }
+                        @if let Some(hs) = &insights.health_summary {
+                            div class="doom-session" {
+                                strong { "Health Connect" }
+                                div class="cov-meta" {
+                                    @if let Some(d) = hs.distance_m { (format!("{:.2} km ", d / 1000.0)) }
+                                    @if let Some(k) = hs.active_kcal { (format!("· {k:.0} kcal ")) }
+                                    @if let Some(m) = hs.exercise_mins {
+                                        (format!("· {m}m {}", hs.exercise_type.as_deref().unwrap_or("workout")))
+                                    }
+                                    @if let Some(sm) = hs.hc_sleep_mins {
+                                        (format!("· sleep {}h {}m", sm / 60, sm % 60))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. Compact Recent Activity preview (keeps Overview scannable while linking to Timeline tab)
         section class="card" {
             div class="section-head" {
@@ -1230,11 +1276,27 @@ fn render_health_tab(
             section class="card" {
                 div class="section-head" {
                     span class="section-title" { "Laptop Telemetry & Overhead" }
-                    @if let Some(t) = insights.temp_latest_c {
-                        span class="pill pill-sky" { (format!("{t:.0}°C")) }
+                    div style="display:flex;gap:0.35rem;flex-wrap:wrap;" {
+                        @if insights.laptop_docked == Some(true) {
+                            span class="pill pill-teal" { "Docked" }
+                        }
+                        @if let Some((gpct, gtemp)) = insights.gpu_latest {
+                            span class="pill pill-indigo" {
+                                (format!("GPU {gpct:.0}%"))
+                                @if let Some(gt) = gtemp { (format!(" · {gt:.0}°C")) }
+                            }
+                        }
+                        @if let Some(t) = insights.temp_latest_c {
+                            span class="pill pill-sky" { (format!("{t:.0}°C")) }
+                        }
                     }
                 }
                 (charts::render_polyline_svg(&insights.cpu_sparkline, "#5eead4", "24h laptop CPU trend"))
+                @if !insights.gpu_sparkline.is_empty() {
+                    div style="margin-top:0.5rem;" {
+                        (charts::render_polyline_svg(&insights.gpu_sparkline, "#818cf8", "24h laptop GPU trend"))
+                    }
+                }
                 div class="cov-meta" style="margin-top:0.55rem;" {
                     @if let Some((used, tot)) = insights.ram_latest_mb {
                         "RAM " (format!("{:.1}/{:.1} GB", used / 1024.0, tot / 1024.0))
@@ -1291,7 +1353,7 @@ fn render_health_tab(
             section class="card" {
                 div class="section-head" {
                     span class="section-title" { "Pull Connectors" }
-                    span class="pill pill-indigo" { "ListenBrainz" }
+                    span class="pill pill-indigo" { (connectors.len()) " active" }
                 }
                 @if connectors.is_empty() {
                     div class="muted-note" { "No external pull connectors active." }
@@ -1311,6 +1373,29 @@ fn render_health_tab(
                             @if let Some(ok) = c.last_success_utc_ms {
                                 div class="cov-meta" { "Last success " (format_relative_age(now_ms, ok)) }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        @if !insights.slowdown_culprits.is_empty() {
+            section class="card" style="margin-top:1rem;" {
+                div class="section-head" {
+                    span class="section-title" { "Slowdown Culprits" }
+                    span class="pill pill-amber" { (insights.slowdown_culprits.len()) " spikes" }
+                }
+                @for c in &insights.slowdown_culprits {
+                    div class="doom-session" {
+                        div style="display:flex;justify-content:space-between;align-items:center;" {
+                            strong { (format_local_time(c.utc_ms, insights.tz_offset_secs)) " · " (c.reason.to_uppercase()) }
+                            span class="pill pill-amber" {
+                                (format!("CPU {:.0}%", c.cpu_pct))
+                                @if let Some(gp) = c.gpu_pct { (format!(" · GPU {gp:.0}%")) }
+                            }
+                        }
+                        @if let Some(proc_name) = &c.top_proc {
+                            div class="cov-meta" { "Top process: " (proc_name) }
                         }
                     }
                 }
