@@ -488,9 +488,5 @@ pub(crate) async fn update_doomscroll_settings(
 
 fn internal_err(err: sqlx::Error) -> Response {
     tracing::error!(error = %err, "dashboard query failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("database query error: {err}"),
-    )
-        .into_response()
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 }

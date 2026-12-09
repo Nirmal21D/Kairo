@@ -78,6 +78,28 @@ mod tests {
     use crate::{build_router, db, doomscroll};
 
     #[tokio::test]
+    async fn dashboard_query_errors_hide_database_details_from_clients() {
+        let pool = db::open_pool(std::path::Path::new(":memory:"))
+            .await
+            .expect("in-memory database opens");
+        pool.close().await;
+        let app = build_router(pool);
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(body, "internal server error");
+        assert!(!body.contains("closed pool"));
+    }
+    #[tokio::test]
     async fn post_settings_doomscroll_enforces_same_origin_csrf_guard() {
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -182,8 +204,8 @@ mod tests {
 
         let phone =
             crate::devices::create_device(&pool, "a33-ui", telemetry_core::DeviceKind::Phone)
-            .await
-            .unwrap();
+                .await
+                .unwrap();
         let now = crate::devices::now_utc_ms();
         // Anchor to yesterday overnight (23:00..06:30 UTC) so test never depends on current wall-clock hour.
         let yesterday_midnight = ((now / 86_400_000) - 1) * 86_400_000;
@@ -329,7 +351,8 @@ mod tests {
             r#"{"timestamp_utc_ms":1796076000000,"mode":"verify","verified":true}"#,
         )
         .expect("valid backup marker json");
-        let fresh_html = super::health::render_backup_status(Some(&fresh_marker), now_ms).into_string();
+        let fresh_html =
+            super::health::render_backup_status(Some(&fresh_marker), now_ms).into_string();
         assert!(fresh_html.contains("Last backup"));
         assert!(fresh_html.contains("pill-accent"));
         assert!(fresh_html.contains("2h ago"));
@@ -340,7 +363,8 @@ mod tests {
             r#"{"timestamp_utc_ms":1795900000000,"mode":"daily","verified":false}"#,
         )
         .expect("valid stale backup marker json");
-        let stale_html = super::health::render_backup_status(Some(&stale_marker), now_ms).into_string();
+        let stale_html =
+            super::health::render_backup_status(Some(&stale_marker), now_ms).into_string();
         assert!(stale_html.contains("pill-amber"));
 
         let missing_html = super::health::render_backup_status(None, now_ms).into_string();
