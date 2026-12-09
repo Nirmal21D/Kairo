@@ -2,6 +2,7 @@ package com.personaltelemetry.collector.ui.theme
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +18,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,75 +30,173 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-object TelemetryColors {
-    val Bg = Color(0xFF0B0E13)
-    val Surface = Color(0xFF121721)
-    val SurfaceHigh = Color(0xFF171E2B)
-    val Border = Color(0xFF1F2838)
-    val TextPrimary = Color(0xFFEEF1F6)
-    val TextSecondary = Color(0xFF8F9BB0)
-    val TextMuted = Color(0xFF5F6C82)
+data class TelemetryPalette(
+    val bg: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val border: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textMuted: Color,
+    val ok: Color,
+    val okBg: Color,
+    val cyan: Color,
+    val cyanBg: Color,
+    val violet: Color,
+    val violetBg: Color,
+    val indigo: Color,
+    val warn: Color,
+    val warnBg: Color,
+    val err: Color,
+    val errBg: Color,
+)
 
-    // Calm Oura-inspired semantic palette matching the web hub
-    val Ok = Color(0xFF5EEAD4)        // sage-teal (Focus / Healthy)
-    val OkBg = Color(0xFF0F2625)
-    val Cyan = Color(0xFF7DD3FC)      // soft sky (Steps / Sync)
-    val CyanBg = Color(0xFF112433)
-    val Violet = Color(0xFFB794F4)    // soft lavender (Phone screen / notifications)
-    val VioletBg = Color(0xFF211B33)
-    val Indigo = Color(0xFF818CF8)    // rest / sleep
-    val Warn = Color(0xFFF6AD55)      // warm amber (Doomscroll / notice)
-    val WarnBg = Color(0xFF2A2012)
-    val Err = Color(0xFFF87171)       // coral (Alert)
-    val ErrBg = Color(0xFF2E161A)
+private val LightSlatePalette = TelemetryPalette(
+    bg = Color(0xFFF1F5F9),          // 60% Cool Mist Slate
+    surface = Color(0xFFFFFFFF),     // Elevated white card
+    surfaceHigh = Color(0xFFE2E8F0),
+    border = Color(0xFFCBD5E1),
+    textPrimary = Color(0xFF1E293B), // 30% Deep Navy-Slate
+    textSecondary = Color(0xFF475569),
+    textMuted = Color(0xFF64748B),
+    ok = Color(0xFF059669),
+    okBg = Color(0xFFD1FAE5),
+    cyan = Color(0xFF4F46E5),        // 10% Crisp Indigo accent
+    cyanBg = Color(0xFFE0E7FF),
+    violet = Color(0xFF4F46E5),
+    violetBg = Color(0xFFEEF2FF),
+    indigo = Color(0xFF4338CA),
+    warn = Color(0xFFD97706),
+    warnBg = Color(0xFFFEF3C7),
+    err = Color(0xFFDC2626),
+    errBg = Color(0xFFFEE2E2),
+)
+
+private val DarkSlatePalette = TelemetryPalette(
+    bg = Color(0xFF0F172A),          // 60% Midnight Navy
+    surface = Color(0xFF1E293B),     // Elevated navy card
+    surfaceHigh = Color(0xFF334155),
+    border = Color(0xFF334155),
+    textPrimary = Color(0xFFF8FAFC), // 30% Soft Ice
+    textSecondary = Color(0xFFCBD5E1),
+    textMuted = Color(0xFF94A3B8),
+    ok = Color(0xFF34D399),
+    okBg = Color(0xFF064E3B),
+    cyan = Color(0xFF818CF8),        // 10% Luminous Periwinkle
+    cyanBg = Color(0xFF312E81),
+    violet = Color(0xFF818CF8),
+    violetBg = Color(0xFF1E1B4B),
+    indigo = Color(0xFFA5B4FC),
+    warn = Color(0xFFFBBF24),
+    warnBg = Color(0xFF451A03),
+    err = Color(0xFFF87171),
+    errBg = Color(0xFF450A0A),
+)
+
+private val LocalTelemetryPalette = staticCompositionLocalOf { DarkSlatePalette }
+
+object TelemetryColors {
+    val Bg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.bg
+    val Surface: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.surface
+    val SurfaceHigh: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.surfaceHigh
+    val Border: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.border
+    val TextPrimary: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.textPrimary
+    val TextSecondary: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.textSecondary
+    val TextMuted: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.textMuted
+    val Ok: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.ok
+    val OkBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.okBg
+    val Cyan: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.cyan
+    val CyanBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.cyanBg
+    val Violet: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.violet
+    val VioletBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.violetBg
+    val Indigo: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.indigo
+    val Warn: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.warn
+    val WarnBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.warnBg
+    val Err: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.err
+    val ErrBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.errBg
 }
 
-private val ObsidianColorScheme = darkColorScheme(
-    primary = TelemetryColors.Cyan,
-    onPrimary = Color(0xFF051524),
-    primaryContainer = TelemetryColors.CyanBg,
-    onPrimaryContainer = TelemetryColors.Cyan,
-    secondary = TelemetryColors.Violet,
-    onSecondary = Color(0xFF160F2E),
-    secondaryContainer = TelemetryColors.VioletBg,
-    onSecondaryContainer = TelemetryColors.Violet,
-    tertiary = TelemetryColors.Ok,
-    onTertiary = Color(0xFF042117),
-    tertiaryContainer = TelemetryColors.OkBg,
-    onTertiaryContainer = TelemetryColors.Ok,
-    background = TelemetryColors.Bg,
-    onBackground = TelemetryColors.TextPrimary,
-    surface = TelemetryColors.Surface,
-    onSurface = TelemetryColors.TextPrimary,
-    surfaceVariant = TelemetryColors.SurfaceHigh,
-    onSurfaceVariant = TelemetryColors.TextSecondary,
-    outline = TelemetryColors.Border,
-    error = TelemetryColors.Err,
-    onError = Color(0xFF2B0B10),
-    errorContainer = TelemetryColors.ErrBg,
-    onErrorContainer = TelemetryColors.Err,
+private val LightSlateColorScheme = lightColorScheme(
+    primary = LightSlatePalette.cyan,
+    onPrimary = Color.White,
+    primaryContainer = LightSlatePalette.cyanBg,
+    onPrimaryContainer = LightSlatePalette.cyan,
+    secondary = LightSlatePalette.violet,
+    onSecondary = Color.White,
+    secondaryContainer = LightSlatePalette.violetBg,
+    onSecondaryContainer = LightSlatePalette.violet,
+    tertiary = LightSlatePalette.ok,
+    onTertiary = Color.White,
+    tertiaryContainer = LightSlatePalette.okBg,
+    onTertiaryContainer = LightSlatePalette.ok,
+    background = LightSlatePalette.bg,
+    onBackground = LightSlatePalette.textPrimary,
+    surface = LightSlatePalette.surface,
+    onSurface = LightSlatePalette.textPrimary,
+    surfaceVariant = LightSlatePalette.surfaceHigh,
+    onSurfaceVariant = LightSlatePalette.textSecondary,
+    outline = LightSlatePalette.border,
+    error = LightSlatePalette.err,
+    onError = Color.White,
+    errorContainer = LightSlatePalette.errBg,
+    onErrorContainer = LightSlatePalette.err,
+)
+
+private val DarkSlateColorScheme = darkColorScheme(
+    primary = DarkSlatePalette.cyan,
+    onPrimary = Color(0xFF0F172A),
+    primaryContainer = DarkSlatePalette.cyanBg,
+    onPrimaryContainer = DarkSlatePalette.cyan,
+    secondary = DarkSlatePalette.violet,
+    onSecondary = Color(0xFF0F172A),
+    secondaryContainer = DarkSlatePalette.violetBg,
+    onSecondaryContainer = DarkSlatePalette.violet,
+    tertiary = DarkSlatePalette.ok,
+    onTertiary = Color(0xFF052E16),
+    tertiaryContainer = DarkSlatePalette.okBg,
+    onTertiaryContainer = DarkSlatePalette.ok,
+    background = DarkSlatePalette.bg,
+    onBackground = DarkSlatePalette.textPrimary,
+    surface = DarkSlatePalette.surface,
+    onSurface = DarkSlatePalette.textPrimary,
+    surfaceVariant = DarkSlatePalette.surfaceHigh,
+    onSurfaceVariant = DarkSlatePalette.textSecondary,
+    outline = DarkSlatePalette.border,
+    error = DarkSlatePalette.err,
+    onError = Color(0xFF450A0A),
+    errorContainer = DarkSlatePalette.errBg,
+    onErrorContainer = DarkSlatePalette.err,
 )
 
 @Composable
-fun TelemetryTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = ObsidianColorScheme,
-        content = content,
-    )
+fun TelemetryTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit,
+) {
+    val palette = if (darkTheme) DarkSlatePalette else LightSlatePalette
+    val scheme = if (darkTheme) DarkSlateColorScheme else LightSlateColorScheme
+    CompositionLocalProvider(LocalTelemetryPalette provides palette) {
+        MaterialTheme(
+            colorScheme = scheme,
+            content = content,
+        )
+    }
 }
 
 @Composable
 fun SurfaceCard(
     modifier: Modifier = Modifier,
-    containerColor: Color = TelemetryColors.Surface,
-    borderColor: Color = TelemetryColors.Border,
+    containerColor: Color = Color.Unspecified,
+    borderColor: Color = Color.Unspecified,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val resolvedBg = if (containerColor == Color.Unspecified) TelemetryColors.Surface else containerColor
+    val resolvedBorder = if (borderColor == Color.Unspecified) TelemetryColors.Border else borderColor
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
+        colors = CardDefaults.cardColors(containerColor = resolvedBg),
+        border = BorderStroke(1.dp, resolvedBorder),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

@@ -154,17 +154,17 @@ fun AppPrivacyScreen(
                         shape = RoundedCornerShape(10.dp),
                         onClick = onConfirmReview,
                     ) {
-                        Text("Confirm Review (${rules.size})")
+                        Text("Confirm (${rules.size})", maxLines = 1, softWrap = false)
                     }
                 }
                 OutlinedButton(
-                    modifier = if (appReviewDone) Modifier.fillMaxWidth() else Modifier,
+                    modifier = if (appReviewDone) Modifier.fillMaxWidth() else Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
                     onClick = onRefreshApps,
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
-                    Text("Rescan Installed Apps")
+                    Text("Rescan Apps", maxLines = 1, softWrap = false)
                 }
             }
         }

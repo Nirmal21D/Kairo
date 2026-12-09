@@ -159,6 +159,12 @@ private fun CollectorScreen(
             UsageCollector.refreshInstalledAppsAndRules(context, app.queueDao)
         }
         refreshSystemChecks()
+        while (true) {
+            kotlinx.coroutines.delay(30_000L)
+            dailyInsights = withContext(Dispatchers.IO) {
+                UsageCollector.computeTodayInsights(context, app.queueDao)
+            }
+        }
     }
 
     DisposableEffect(activityLifecycle) {
