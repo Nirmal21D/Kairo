@@ -334,6 +334,36 @@ class SettingsStore(
         }
     }
 
+    fun recordScreenTransition(timestampMs: Long, eventType: Int) {
+        if (timestampMs <= 0L) return
+        synchronized(screenBufferLock) {
+            val entries = decodeScreenTransitions(prefs.getString(KEY_SCREEN_TRANSITIONS, null))
+                .toMutableList()
+            val last = entries.lastOrNull()
+            if (last != null && last.second == eventType && kotlin.math.abs(timestampMs - last.first) < 500L) {
+                return
+            }
+            entries += (timestampMs to eventType)
+            val trimmed = if (entries.size > MAX_SCREEN_TRANSITIONS) {
+                entries.takeLast(MAX_SCREEN_TRANSITIONS)
+            } else {
+                entries
+            }
+            prefs.edit().putString(KEY_SCREEN_TRANSITIONS, encodeScreenTransitions(trimmed)).apply()
+        }
+    }
+
+    fun drainScreenTransitions(windowStartMs: Long, windowEndMs: Long): List<Pair<Long, Int>> {
+        synchronized(screenBufferLock) {
+            val entries = decodeScreenTransitions(prefs.getString(KEY_SCREEN_TRANSITIONS, null))
+            if (entries.isEmpty()) return emptyList()
+            val inWindow = entries.filter { (ts, _) -> ts in windowStartMs..windowEndMs }
+            val remaining = entries.filter { (ts, _) -> ts > windowEndMs }
+            prefs.edit().putString(KEY_SCREEN_TRANSITIONS, encodeScreenTransitions(remaining)).apply()
+            return inWindow
+        }
+    }
+
     fun observedRetentionHours(nowMs: Long = System.currentTimeMillis()): Double? =
         readSnapshot().observedRetentionHours(nowMs)
 
@@ -400,5 +430,23 @@ class SettingsStore(
         private const val KEY_LAST_BATTERY_PCT = "last_battery_pct"
         private const val KEY_LAST_BATTERY_CHARGING = "last_battery_charging"
         private const val KEY_LAST_BATTERY_MS = "last_battery_utc_ms"
+        private const val KEY_SCREEN_TRANSITIONS = "buffered_screen_transitions"
+        private const val MAX_SCREEN_TRANSITIONS = 64
+        private val screenBufferLock = Any()
+
+        private fun decodeScreenTransitions(raw: String?): List<Pair<Long, Int>> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw.split(';')
+                .mapNotNull { part ->
+                    val pieces = part.split(':', limit = 2)
+                    if (pieces.size != 2) return@mapNotNull null
+                    val ts = pieces[0].toLongOrNull() ?: return@mapNotNull null
+                    val evType = pieces[1].toIntOrNull() ?: return@mapNotNull null
+                    ts to evType
+                }
+        }
+
+        private fun encodeScreenTransitions(entries: List<Pair<Long, Int>>): String =
+            entries.joinToString(";") { (ts, evType) -> "$ts:$evType" }
     }
 }

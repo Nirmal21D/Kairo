@@ -1,8 +1,10 @@
 package com.personaltelemetry.collector.usage
 
+import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.os.PowerManager
 import com.personaltelemetry.collector.data.AppPrivacyRuleEntity
 import com.personaltelemetry.collector.data.EventDraft
 import com.personaltelemetry.collector.data.InstalledAppsScanner
@@ -119,10 +121,8 @@ object UsageCollector {
             )
         }
 
-        val rawEvents = queryRawEvents(usm, windowStartMs, windowEndMs)
-        if (rawEvents.isNotEmpty()) {
-            settings.recordObservedUsageTimestamp(rawEvents.minOf { it.timestampMs })
-        }
+        val rawEvents = queryMergedEvents(context, settings, usm, windowStartMs, windowEndMs)
+        val (isInteractiveNow, isLockedNow) = readHardwareScreenFlags(context)
 
         val labelCache = HashMap<String, String>()
         val reduced = UsageEventReducer.reduce(
@@ -143,6 +143,8 @@ object UsageCollector {
             tzOffsetProvider = { utcMs -> TimeZone.getDefault().getOffset(utcMs) / 1000 },
             sessionIdFactory = { utcMs -> UlidGenerator.newUlid(utcMs) },
             trigger = trigger,
+            isInteractiveNow = isInteractiveNow,
+            isLockedNow = isLockedNow,
         )
 
         dao.commitUsageRun(
@@ -206,7 +208,8 @@ object UsageCollector {
                             val clampedStart = maxOf(0L, nowMs - MAX_LOOKBACK_MS)
                             val startMs = maxOf(clampedStart, state.lastUsageCursorMs)
                             val ruleMap = dao.getAllPrivacyRules().associateBy { it.packageName }
-                            val raw = queryRawEvents(usm, startMs, nowMs)
+                            val raw = queryMergedEvents(context, settings, usm, startMs, nowMs)
+                            val (isInteractiveNow, isLockedNow) = readHardwareScreenFlags(context)
                             val reduced = UsageEventReducer.reduce(
                                 windowStartMs = startMs,
                                 windowEndMs = nowMs,
@@ -229,6 +232,8 @@ object UsageCollector {
                                 sessionIdFactory = { utcMs -> UlidGenerator.newUlid(utcMs) },
                                 trigger = "pause",
                                 closingForPause = true,
+                                isInteractiveNow = isInteractiveNow,
+                                isLockedNow = isLockedNow,
                             )
                             dao.commitUsageRun(
                                 drafts = reduced.drafts,
@@ -410,6 +415,27 @@ object UsageCollector {
             longestFeedStreakMs = maxStreakMs,
             longestFeedPackage = maxPkg,
         )
+    }
+
+    private fun queryMergedEvents(
+        context: Context,
+        settings: SettingsStore,
+        usm: UsageStatsManager,
+        startMs: Long,
+        endMs: Long,
+    ): List<RawUsageEvent> {
+        val raw = queryRawEvents(usm, startMs, endMs)
+        if (raw.isNotEmpty()) {
+            settings.recordObservedUsageTimestamp(raw.minOf { it.timestampMs })
+        }
+        val buffered = settings.drainScreenTransitions(startMs, endMs)
+        return UsageEventReducer.mergeSupplementalScreenEvents(raw, buffered)
+    }
+
+    private fun readHardwareScreenFlags(context: Context): Pair<Boolean?, Boolean?> {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return pm?.isInteractive to km?.isKeyguardLocked
     }
 
     private fun queryRawEvents(

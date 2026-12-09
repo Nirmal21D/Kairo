@@ -344,7 +344,12 @@ fn validate_metadata_allowlist(
                 })?;
                 if !matches!(
                     reason,
-                    "app_switch" | "screen_off" | "keyguard_lock" | "flush" | "pause"
+                    "app_switch"
+                        | "screen_off"
+                        | "keyguard_lock"
+                        | "flush"
+                        | "pause"
+                        | "activity_pause"
                 ) {
                     return Err(format!(
                         "event seq {seq}: invalid screen_session closed_reason '{reason}'"
@@ -662,16 +667,52 @@ mod tests {
         assert!(
             IngestEvent {
                 source: "phone".to_owned(),
-                kind: "screen_state".to_owned(),
-                metadata: serde_json::json!({"state": "screen_off", "reason": "usage_events"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
+                kind: "screen_session".to_owned(),
+                metadata: serde_json::json!({
+                    "package": "com.sec.android.app.camera",
+                    "app": "Camera",
+                    "closed_reason": "activity_pause"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
                 ..base.clone()
             }
             .validate()
             .is_ok()
         );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "screen_session".to_owned(),
+                metadata: serde_json::json!({
+                    "package": "com.sec.android.app.camera",
+                    "app": "Camera",
+                    "closed_reason": "bogus_reason"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        for reason in ["usage_events", "broadcast_receiver", "power_manager_reconcile"] {
+            assert!(
+                IngestEvent {
+                    source: "phone".to_owned(),
+                    kind: "screen_state".to_owned(),
+                    metadata: serde_json::json!({"state": "screen_off", "reason": reason})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    ..base.clone()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
         assert!(
             IngestEvent {
                 source: "phone".to_owned(),

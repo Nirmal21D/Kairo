@@ -23,6 +23,7 @@ data class RawUsageEvent(
     val timestampMs: Long,
     val eventType: Int,
     val packageName: String? = null,
+    val reason: String = "usage_events",
 )
 
 data class ReducerCarryState(
@@ -47,6 +48,34 @@ data class ReduceOutput(
 object UsageEventReducer {
     const val DEFAULT_MIN_SESSION_MS = 500L
     const val DEFAULT_INTRA_APP_BRIDGE_MS = 2_000L
+    const val DEFAULT_RECEIVER_DEDUP_MS = 3_000L
+
+    /**
+     * Merges fallback transitions captured by `ScreenStateMonitor` when `UsageStatsManager`
+     * omits an identical transition within `±dedupWindowMs`.
+     */
+    fun mergeSupplementalScreenEvents(
+        usageEvents: List<RawUsageEvent>,
+        receiverEvents: List<Pair<Long, Int>>,
+        dedupWindowMs: Long = DEFAULT_RECEIVER_DEDUP_MS,
+    ): List<RawUsageEvent> {
+        if (receiverEvents.isEmpty()) return usageEvents
+        val merged = usageEvents.toMutableList()
+        for ((ts, evType) in receiverEvents) {
+            val covered = usageEvents.any { ev ->
+                ev.eventType == evType && kotlin.math.abs(ev.timestampMs - ts) <= dedupWindowMs
+            }
+            if (!covered) {
+                merged += RawUsageEvent(
+                    timestampMs = ts,
+                    eventType = evType,
+                    packageName = "android",
+                    reason = "broadcast_receiver",
+                )
+            }
+        }
+        return merged
+    }
 
     fun reduce(
         windowStartMs: Long,
@@ -61,6 +90,8 @@ object UsageEventReducer {
         closingForPause: Boolean = false,
         minSessionDurationMs: Long = DEFAULT_MIN_SESSION_MS,
         intraAppBridgeMs: Long = DEFAULT_INTRA_APP_BRIDGE_MS,
+        isInteractiveNow: Boolean? = null,
+        isLockedNow: Boolean? = null,
     ): ReduceOutput {
         if (windowEndMs <= windowStartMs) {
             return ReduceOutput(
@@ -147,13 +178,13 @@ object UsageEventReducer {
             }
         }
 
-        fun emitScreenState(ts: Long, state: String) {
+        fun emitScreenState(ts: Long, state: String, reason: String = "usage_events") {
             if (lastScreenState == state && lastScreenStateTs == ts) return
             lastScreenState = state
             lastScreenStateTs = ts
             val meta = buildJsonObject {
                 put("state", state)
-                put("reason", "usage_events")
+                put("reason", reason)
             }.toString()
             drafts += EventDraft(
                 source = "phone",
@@ -207,26 +238,29 @@ object UsageEventReducer {
                 UsageEventTypes.ACTIVITY_PAUSED -> {
                     val pkg = ev.packageName?.trim().orEmpty()
                     if (activePkg != null && (pkg.isEmpty() || activePkg == pkg)) {
-                        emitClosedSession(endMs = ts, reason = "app_switch", clearActive = true)
+                        val reason = classifyPauseReason(ordered, idx, intraAppBridgeMs)
+                        if (reason != null) {
+                            emitClosedSession(endMs = ts, reason = reason, clearActive = true)
+                        }
                     }
                 }
 
                 UsageEventTypes.SCREEN_INTERACTIVE -> {
-                    emitScreenState(ts, "screen_on")
+                    emitScreenState(ts, "screen_on", reason = ev.reason)
                 }
 
                 UsageEventTypes.SCREEN_NON_INTERACTIVE -> {
                     emitClosedSession(endMs = ts, reason = "screen_off", clearActive = true)
-                    emitScreenState(ts, "screen_off")
+                    emitScreenState(ts, "screen_off", reason = ev.reason)
                 }
 
                 UsageEventTypes.KEYGUARD_SHOWN -> {
                     emitClosedSession(endMs = ts, reason = "keyguard_lock", clearActive = true)
-                    emitScreenState(ts, "locked")
+                    emitScreenState(ts, "locked", reason = ev.reason)
                 }
 
                 UsageEventTypes.KEYGUARD_HIDDEN -> {
-                    emitScreenState(ts, "unlocked")
+                    emitScreenState(ts, "unlocked", reason = ev.reason)
                 }
 
                 UsageEventTypes.DEVICE_SHUTDOWN -> {
@@ -252,6 +286,26 @@ object UsageEventReducer {
                         }
                     }
                 }
+            }
+        }
+
+        // Reconcile end-of-window hardware state so missed OS events do not strand sessions open.
+        if (isInteractiveNow == false) {
+            if (activePkg != null) {
+                emitClosedSession(endMs = windowEndMs, reason = "screen_off", clearActive = true)
+            }
+            if (lastScreenState != "screen_off" && lastScreenState != "locked") {
+                emitScreenState(windowEndMs, "screen_off", reason = "power_manager_reconcile")
+            }
+        }
+        if (isLockedNow == true && lastScreenState != "locked") {
+            emitScreenState(windowEndMs, "locked", reason = "keyguard_reconcile")
+        } else if (isInteractiveNow == true &&
+            (lastScreenState == "screen_off" || lastScreenState == "locked")
+        ) {
+            emitScreenState(windowEndMs, "screen_on", reason = "power_manager_reconcile")
+            if (isLockedNow == false) {
+                emitScreenState(windowEndMs, "unlocked", reason = "keyguard_reconcile")
             }
         }
 
@@ -371,5 +425,29 @@ object UsageEventReducer {
             }
         }
         return skipped
+    }
+
+    private fun classifyPauseReason(
+        ordered: List<RawUsageEvent>,
+        pauseIdx: Int,
+        intraAppBridgeMs: Long,
+    ): String? {
+        val pauseTs = ordered[pauseIdx].timestampMs
+        for (j in (pauseIdx + 1) until ordered.size) {
+            val cand = ordered[j]
+            if (cand.timestampMs - pauseTs > intraAppBridgeMs) {
+                return "activity_pause"
+            }
+            when (cand.eventType) {
+                UsageEventTypes.NOTIFICATION_INTERRUPTION -> continue
+                UsageEventTypes.ACTIVITY_RESUMED -> return "app_switch"
+                UsageEventTypes.SCREEN_NON_INTERACTIVE,
+                UsageEventTypes.KEYGUARD_SHOWN,
+                UsageEventTypes.DEVICE_SHUTDOWN,
+                -> return null
+                else -> return "activity_pause"
+            }
+        }
+        return "activity_pause"
     }
 }

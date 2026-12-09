@@ -456,4 +456,127 @@ class UsageReducerAndPrivacyTest {
         assertFalse(insights.topApps.any { it.packageName.contains("phonepe") })
         assertEquals(1_500_000L, insights.longestFeedStreakMs)
     }
+
+    @Test
+    fun screenTransitionBufferInjectsMissingEventsAndDedupsAgainstUsageEvents() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val settings = SettingsStore(context, testCipher)
+        settings.recordScreenTransition(100_000L, UsageEventTypes.SCREEN_NON_INTERACTIVE)
+        settings.recordScreenTransition(200_000L, UsageEventTypes.SCREEN_INTERACTIVE)
+
+        val drained = settings.drainScreenTransitions(90_000L, 210_000L)
+        assertEquals(2, drained.size)
+        // Re-draining same range must return empty.
+        assertEquals(0, settings.drainScreenTransitions(90_000L, 210_000L).size)
+
+        val usageEvents = listOf(
+            RawUsageEvent(95_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.sec.android.app.camera"),
+            RawUsageEvent(201_000L, UsageEventTypes.SCREEN_INTERACTIVE, "android"),
+        )
+        val merged = UsageEventReducer.mergeSupplementalScreenEvents(usageEvents, drained)
+        assertEquals(3, merged.size) // Missing SCREEN_NON_INTERACTIVE added; duplicate SCREEN_INTERACTIVE skipped.
+
+        val out = UsageEventReducer.reduce(
+            windowStartMs = 90_000L,
+            windowEndMs = 210_000L,
+            rawEvents = merged,
+            initialState = ReducerCarryState(),
+            privacyRuleLookup = { pkg, _ -> PrivacyDefaults.classify(pkg).mode },
+            labelResolver = { "Camera" },
+            tzOffsetProvider = { 19800 },
+            sessionIdFactory = { "sid_buf" },
+            trigger = "periodic_work",
+        )
+        val cam = out.drafts.first { it.kind == "screen_session" }
+        assertEquals(100_000L, cam.endUtcMs)
+        val camMeta = Json.parseToJsonElement(cam.metadataJson).jsonObject
+        assertEquals("screen_off", camMeta["closed_reason"]!!.jsonPrimitive.content)
+
+        val states = out.drafts.filter { it.kind == "screen_state" }
+        assertEquals(2, states.size)
+        val offMeta = Json.parseToJsonElement(states[0].metadataJson).jsonObject
+        val onMeta = Json.parseToJsonElement(states[1].metadataJson).jsonObject
+        assertEquals("screen_off", offMeta["state"]!!.jsonPrimitive.content)
+        assertEquals("broadcast_receiver", offMeta["reason"]!!.jsonPrimitive.content)
+        assertEquals("screen_on", onMeta["state"]!!.jsonPrimitive.content)
+        assertEquals("usage_events", onMeta["reason"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun powerManagerAndKeyguardReconcileCloseOrphanedSessionAtWindowEnd() {
+        val out1 = UsageEventReducer.reduce(
+            windowStartMs = 40_000L,
+            windowEndMs = 120_000L,
+            rawEvents = listOf(
+                RawUsageEvent(50_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.reddit.frontpage"),
+            ),
+            initialState = ReducerCarryState(lastScreenState = "unlocked"),
+            privacyRuleLookup = { pkg, _ -> PrivacyDefaults.classify(pkg).mode },
+            labelResolver = { "Reddit" },
+            tzOffsetProvider = { 19800 },
+            sessionIdFactory = { "sid_pm" },
+            trigger = "periodic_work",
+            isInteractiveNow = false,
+            isLockedNow = true,
+        )
+        val closed = out1.drafts.filter { it.kind == "screen_session" }
+        assertEquals(1, closed.size)
+        assertEquals(120_000L, closed[0].endUtcMs)
+        assertEquals(
+            "screen_off",
+            Json.parseToJsonElement(closed[0].metadataJson).jsonObject["closed_reason"]!!.jsonPrimitive.content,
+        )
+        assertNull(out1.nextState.activePackage)
+
+        val states = out1.drafts.filter { it.kind == "screen_state" }
+        assertEquals(2, states.size)
+        assertEquals("screen_off", Json.parseToJsonElement(states[0].metadataJson).jsonObject["state"]!!.jsonPrimitive.content)
+        assertEquals("power_manager_reconcile", Json.parseToJsonElement(states[0].metadataJson).jsonObject["reason"]!!.jsonPrimitive.content)
+        assertEquals("locked", Json.parseToJsonElement(states[1].metadataJson).jsonObject["state"]!!.jsonPrimitive.content)
+        assertEquals("keyguard_reconcile", Json.parseToJsonElement(states[1].metadataJson).jsonObject["reason"]!!.jsonPrimitive.content)
+
+        // Second run while still asleep/locked must be completely idempotent.
+        val out2 = UsageEventReducer.reduce(
+            windowStartMs = 120_000L,
+            windowEndMs = 180_000L,
+            rawEvents = emptyList(),
+            initialState = out1.nextState,
+            privacyRuleLookup = { pkg, _ -> PrivacyDefaults.classify(pkg).mode },
+            labelResolver = { "Reddit" },
+            tzOffsetProvider = { 19800 },
+            sessionIdFactory = { "sid_pm2" },
+            trigger = "periodic_work",
+            isInteractiveNow = false,
+            isLockedNow = true,
+        )
+        assertTrue(out2.drafts.none { it.kind == "screen_state" })
+    }
+
+    @Test
+    fun bareActivityPauseUsesActivityPauseWhileImmediateSwitchUsesAppSwitch() {
+        val out = UsageEventReducer.reduce(
+            windowStartMs = 0L,
+            windowEndMs = 150_000L,
+            rawEvents = listOf(
+                RawUsageEvent(10_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.sec.android.app.camera"),
+                RawUsageEvent(20_000L, UsageEventTypes.ACTIVITY_PAUSED, "com.sec.android.app.camera"),
+                RawUsageEvent(90_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.sec.android.app.launcher"),
+                RawUsageEvent(100_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.sec.android.app.camera"),
+                RawUsageEvent(110_000L, UsageEventTypes.ACTIVITY_PAUSED, "com.sec.android.app.camera"),
+                RawUsageEvent(110_400L, UsageEventTypes.ACTIVITY_RESUMED, "com.sec.android.gallery3d"),
+            ),
+            initialState = ReducerCarryState(),
+            privacyRuleLookup = { _, _ -> PrivacyMode.VISIBLE },
+            labelResolver = { pkg -> pkg.substringAfterLast('.') },
+            tzOffsetProvider = { 19800 },
+            sessionIdFactory = { ts -> "sid_$ts" },
+            trigger = "periodic_work",
+        )
+        val sessions = out.drafts.filter { it.kind == "screen_session" }
+        assertEquals(4, sessions.size)
+        val barePauseReason = Json.parseToJsonElement(sessions[0].metadataJson).jsonObject["closed_reason"]!!.jsonPrimitive.content
+        assertEquals("activity_pause", barePauseReason)
+        val switchReason = Json.parseToJsonElement(sessions[2].metadataJson).jsonObject["closed_reason"]!!.jsonPrimitive.content
+        assertEquals("app_switch", switchReason)
+    }
 }
