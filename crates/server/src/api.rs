@@ -45,11 +45,12 @@ struct ApiErrorBody {
     error: String,
 }
 
-pub struct ApiError(String);
+pub struct ApiError;
 
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
-        Self(err.to_string())
+        tracing::error!(error = %err, "read API query failed");
+        Self
     }
 }
 
@@ -57,7 +58,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiErrorBody { error: self.0 }),
+            Json(ApiErrorBody {
+                error: "internal server error".to_owned(),
+            }),
         )
             .into_response()
     }
@@ -76,7 +79,9 @@ pub async fn get_events(
 }
 
 /// `GET /v1/devices` — returns registered devices without exposing token hashes.
-pub async fn get_devices(State(pool): State<SqlitePool>) -> Result<Json<DevicesResponse>, ApiError> {
+pub async fn get_devices(
+    State(pool): State<SqlitePool>,
+) -> Result<Json<DevicesResponse>, ApiError> {
     let devices = queries::list_device_views(&pool).await?;
     Ok(Json(DevicesResponse {
         count: devices.len(),
@@ -181,7 +186,11 @@ mod tests {
     }
 
     async fn get_bytes(app: &axum::Router, uri: &str) -> (StatusCode, String) {
-        let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -227,10 +236,16 @@ mod tests {
             .method("POST")
             .uri("/v1/ingest")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {}", g15.plaintext_token))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", g15.plaintext_token),
+            )
             .body(Body::from(laptop_batch))
             .unwrap();
-        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
 
         let phone_batch = serde_json::to_vec(&IngestBatchRequest {
             epoch: "ep-a33".to_owned(),
@@ -260,7 +275,10 @@ mod tests {
             )
             .body(Body::from(phone_batch))
             .unwrap();
-        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
 
         // Verify /v1/coverage returns the derived coverage row computed automatically on ingest.
         let (status, cov_body) = get_bytes(&app, "/v1/coverage?device=g15").await;
@@ -272,7 +290,11 @@ mod tests {
         // Filter /v1/events by source and time window.
         let (status, body) = get_bytes(
             &app,
-            &format!("/v1/events?source=laptop&from_utc_ms={}&to_utc_ms={}", now - 15_000, now),
+            &format!(
+                "/v1/events?source=laptop&from_utc_ms={}&to_utc_ms={}",
+                now - 15_000,
+                now
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -356,6 +378,21 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let an_parsed: AnalyticsSummaryResponse = serde_json::from_str(&analytics_body).unwrap();
         assert_eq!(an_parsed.window_days, 14);
+
+        cleanup(pool, path).await;
+    }
+
+    #[tokio::test]
+    async fn read_api_errors_hide_database_details_from_clients() {
+        let (app, pool, path) = setup_app("hidden_api_error").await;
+        pool.close().await;
+
+        let (status, body) = get_bytes(&app, "/v1/events").await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"], "internal server error");
+        assert!(!body.contains("PoolClosed"));
 
         cleanup(pool, path).await;
     }

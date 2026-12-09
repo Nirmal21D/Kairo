@@ -14,6 +14,7 @@ import com.personaltelemetry.collector.data.TokenCipher
 import com.personaltelemetry.collector.network.IngestClient
 import com.personaltelemetry.collector.network.TailnetUrlValidator
 import com.personaltelemetry.collector.sync.IngestSyncWorker
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -109,6 +110,13 @@ class QueueAndSyncTest {
         val res = IngestSyncWorker.runSync(dao, settings, client)
         assertEquals("sync failed: ${settings.lastSyncStatus}", ListenableWorker.Result.success(), res)
         assertEquals(0, dao.pendingCount())
+        assertEquals(1, dao.observeQuarantinedCount().first())
+        val quarantined = dao.observeRecentQuarantined().first().single()
+        assertEquals(2L, quarantined.seq)
+        assertEquals(400, quarantined.httpStatus)
+        assertTrue(quarantined.reason.contains("path not allowed"))
+        assertTrue(quarantined.rawJson.contains("bad/path"))
+        assertEquals("Uploaded 1 (dup=0, quarantined=1)", settings.lastSyncStatus)
 
         // Enqueue seq 3, verify 5xx returns Result.retry() and preserves seq 3 safely in queue.
         dao.enqueueEvents(

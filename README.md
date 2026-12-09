@@ -26,13 +26,13 @@ flowchart LR
 
     subgraph Hub["Telemetry Server (Rust Single Binary · Tailscale Only)"]
         ING["POST /v1/ingest<br/>(SHA-256 Bearer Token + Schema Allow-List)"]
-        LB["ListenBrainz Poller<br/>(24h Overlap Dedup)"]
+        CONN["ListenBrainz · GitHub · Calendar<br/>(pollers + deduplication)"]
         DB[("SQLite WAL<br/>raw_events + events<br/>coverage + rollups")]
         AN["Derived Engines<br/>Coverage (--explain) · Sleep (Est.)<br/>Doomscroll · Cross-Signal Analytics"]
         UI["Web Dashboard (Maud + htmx + SVG)<br/>& JSON API (/v1/*)"]
 
         ING --> DB
-        LB --> DB
+        CONN --> DB
         DB --> AN --> UI
     end
 
@@ -52,18 +52,18 @@ flowchart LR
 - **Privacy Controls:** Live-reloaded `ignore-apps.txt` supporting `private` (`"(private)"`) or `omit` modes.
 
 ### 2. Android Collector (`android/`)
-- **On-Device Daily Companion:** Calm dark Material 3 UI (`Today` | `Privacy` | `Settings`) computing today's screen time, Top Apps, notification count, and local feed-stretch alerts completely offline.
+- **On-Device Daily Companion:** Light/dark Espresso Material 3 UI (`Today` | `Privacy` | `Settings`) computing today's screen time, top apps, notification count, and local feed-stretch alerts.
 - **Usage & Notification Counts:** Uses `UsageStatsManager` (`screen_session`, `screen_state`, `usage_checkpoint`) and `UsageEvents.Event.NOTIFICATION_INTERRUPTION` (`type = 12`) package counts only — **no `NotificationListenerService`**.
 - **Steps & Battery:** Reads Health Connect daily step totals (`StepsCollector`) with idempotent snapshot updates (`300 → 510 → 480`) and battery/charging samples (`BatteryCollector`).
 - **Security & Footprint:** Bearer token encrypted with **AndroidKeyStore AES-256-GCM**, `allowBackup="false"`, Tailscale IP/MagicDNS cleartext guardrails, tested Room `v1 → v2 → v3` migrations, and R8 release minification (**`3.03 MiB`** release APK).
 
 ### 3. Hub Server & Analytics (`crates/server`)
-- **Strict Metadata Allow-List (`crates/core`):** Every pushed batch is validated before any database write (`device_lifecycle`, `app_focus`, `system_sample`, `screen_session`, `screen_state`, `usage_checkpoint`, `steps`, `notification_summary`, `battery_sample`, `listen`).
+- **Strict Metadata Allow-List (`crates/core`):** Every pushed batch is validated before any database write, including laptop and phone events, steps and health summaries, calendar blocks, GitHub activity, and listens.
 - **Coverage Engine (`coverage.rs`):** Explains every second of each day (`observed`, `device asleep/off` / phone `standby`, `paused`, `agent not running`, `pending`, `missing`) via `/v1/coverage` and `telemetry-server coverage --explain`.
 - **Inferred Overnight Sleep (`sleep.rs`):** Estimates sleep stretches (`>= 3h`) where phone screen-off overlaps zero >60s phone or laptop activity (`GET /v1/sleep`).
 - **Doomscroll Watch (`doomscroll.rs`):** Flags continuous feed-app stretches (`>= 20m` configurable in web Settings or CLI; `<= 60s` bounce tolerance) with same-origin CSRF protection on `POST /settings/doomscroll` (`GET /v1/doomscroll`).
 - **Cross-Signal Analytics (`analytics.rs`):** Computes deep focus blocks (`>= 25m`), active laptop input ratio, phone pickups/alert rate, Music × Dev overlap, late-night (`22:00–02:00`) screen load vs sleep patterns, and 14-day personal baselines (`GET /v1/analytics`).
-- **Oura-Style Dashboard:** Single-binary server-rendered **Maud + htmx + inline SVGs** (`Overview` daily narrative, 7-day trend sparklines, 24h Rest/Laptop/Phone/Music SVG swimlane, focus donut ring; `Timeline` htmx stream; `Health & Sync` 24h CPU & coverage; `Settings`).
+- **Bento Dashboard:** Single-binary server-rendered **Maud + htmx + locally bundled uPlot/SVG** (`Overview` daily narrative and trends, 24h cross-device swimlane, focus and app breakdowns; `Timeline` event stream; `Health` coverage and system signals; `Settings`).
 
 ---
 
@@ -83,7 +83,7 @@ flowchart LR
 .
 ├── crates/
 │   ├── core/          # Shared event structs, strict allow-list validation, rotating file logger
-│   ├── server/        # Axum API, SQLite WAL migrations, ListenBrainz, coverage/sleep/doomscroll/analytics, Maud UI
+│   ├── server/        # Axum API, SQLite WAL migrations, music/GitHub/Calendar connectors, analytics, Maud UI
 │   └── agent/         # Windows telemetry agent (Win32 FFI, store-and-forward SQLite queue, uploader)
 ├── android/           # Native Kotlin Jetpack Compose collector app (Room, WorkManager, Health Connect, R8)
 ├── scripts/           # Windows update/deploy & WAL-safe restic backup/verify PowerShell scripts

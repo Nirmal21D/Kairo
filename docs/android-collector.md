@@ -6,7 +6,7 @@
 ## 1. G15 Build Environment (No Global Java 8 Changes)
 Your G15 already has:
 - Android SDK at `%LOCALAPPDATA%\Android\Sdk` (`platforms\android-35`, `android-36`, `build-tools\36.0.0`, `cmdline-tools\latest`)
-- `adb.exe` at `C:\Nirmal\platform-tools\adb.exe`
+- `adb.exe` at `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`
 
 Android Gradle Plugin 8.7 requires **JDK 17** (or 21), while keeping your global Oracle Java 8 untouched:
 1. Extract a portable **Eclipse Temurin JDK 17** zip into e.g. `%LOCALAPPDATA%\Programs\temurin-17` (or point to Android Studio's `jbr` directory).
@@ -54,7 +54,7 @@ Back up `android-release.jks` and its password in your password manager / `resti
 ```powershell
 & "$env:LOCALAPPDATA\PersonalTelemetryHub\bin\telemetry-server.exe" `
     --db-path "$env:LOCALAPPDATA\PersonalTelemetryHub\telemetry.db" `
-    device add galaxy-a33 --kind phone
+    device add a33-phone --kind phone
 ```
 
 ## 4. Installing on Samsung Galaxy A33 5G (One UI / Android 16)
@@ -69,6 +69,6 @@ Back up `android-release.jks` and its password in your password manager / `resti
    adb devices
    adb install -r "C:\Nirmal\Personal Pro\android\app\build\outputs\apk\release\app-release.apk"
    ```
-   Open **Personal Telemetry (M1)** → **Settings** → enter `http://<tailscale-ip>:8080` and your `galaxy-a33` token → tap **Save & Test Connection** → switch to **Setup & Health** → tap **Send Test Event** → verify it appears in `/v1/events?source=phone`.
+   Open **Personal Telemetry** → **Settings** → enter `http://<tailscale-ip>:8080` and your `a33-phone` token → tap **Save & Test Connection** → switch to **Setup & Health** → tap **Send Test Event** → verify it appears in `/v1/events?source=phone`.
 4. **Lock the phone back down afterwards:**
    - Turn **USB debugging** (and **Developer options** if unused) **OFF** when done, and re-enable **Auto Blocker** in *Settings → Security and privacy*.
