@@ -24,6 +24,8 @@ This is the consolidated roadmap for remaining development, usability work, plat
 - [ ] Add a unified setup/health screen that explains common failures in plain language: hub offline, Tailscale disconnected, pairing expired, permission missing, or upload pending.
 - [ ] Preserve local data when uninstalling unless the user explicitly chooses to delete it.
 - [ ] Define signed release builds, stable Android signing, artifact checksums, and an update path before distributing builds to other people.
+- [ ] Create 2–3 dashboard screenshots and an optional short demo GIF using a synthetic demo database; do not publish real activity, device names, or private addresses.
+- [ ] Add a concise repository description and relevant topics, then publish a stable release only after the installer, signing, update, and restore paths are ready.
 - [ ] Keep setup instructions generic and scrubbed of personal addresses, usernames, local paths, and credentials.
 
 ### Self-hosted versus hosted decision
@@ -62,7 +64,9 @@ This is the consolidated roadmap for remaining development, usability work, plat
 
 ## Security, privacy, and operations
 
-- [ ] Decide whether read APIs need app-level authentication if the tailnet is shared.
+- [ ] Protect the dashboard, read APIs, and state-changing settings routes before sharing a tailnet or onboarding people outside the owner’s devices. The current router applies bearer-token checks to `/v1/ingest`; dashboard, read APIs, and settings routes do not yet have app-level authentication.
+- [ ] Evaluate Tailscale Serve identity headers for self-hosted dashboard access. If adopted, bind the Kairo backend to localhost and block direct access so clients cannot spoof headers; check how user-owned versus tagged devices behave. Keep device bearer-token auth for ingestion.
+- [ ] If Tailscale Serve is not a good fit, design a Kairo login/session flow. Keep this separate from device tokens and hosted multi-user authentication.
 - [ ] Decide whether to automate rolling pruning. Today pruning is an operator-run guarded command; raw high-frequency samples are intended to be kept for 30 days.
 - [ ] Add an off-device backup target. The current Windows Restic repository and password are both on C:, so that setup does not protect against drive loss.
 - [ ] Keep a tested restore as a release/migration requirement, not just a backup job status.

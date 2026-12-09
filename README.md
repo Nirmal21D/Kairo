@@ -21,6 +21,8 @@ A private, self-hosted activity hub for Android and Windows, built to grow to Li
 
 Kairo collects selected device activity, stores it in a SQLite database you control, and presents it in a web dashboard. The project includes a Rust server, a Windows laptop agent, and a native Android app.
 
+**Name note:** Kairo is the product name. The command and crate are still named `telemetry-server`, and examples use `telemetry.db`; those technical identifiers remain stable for existing scripts and installations.
+
 > **Current setup:** Kairo needs a computer running the server and a private network connection through Tailscale. Setup still involves manual steps; guided setup and simpler device pairing are planned in [future.md](future.md).
 
 ## How Kairo fits together
@@ -67,6 +69,17 @@ Kairo is built for personal data, so collection is narrow and visible.
 | **Optional browser hint** | Active tab hostname when you install and enable the extension | URL paths, query strings, or incognito tabs |
 
 The laptop agent can record **audio-active and microphone-in-use status flags**; it never records audio. Per-app privacy rules can replace an app name with “private” or omit that app. Phone credentials are encrypted with Android Keystore; the server stores device-token hashes. Optional service connectors contact the services you configure to import their data.
+
+### How to verify these claims
+
+These links point to the implementation and focused tests behind the privacy summary. They make the behavior inspectable; they are not a formal proof that every build or platform behaves identically.
+
+| Claim | Code and evidence |
+|---|---|
+| Windows foreground tracking stores an executable name, not a window title; the shared schema rejects title/path fields | [`platform.rs`](crates/agent/src/platform.rs#L834) · [`metadata_allowlist_rejects_window_titles_paths_and_unknown_kinds`](crates/core/src/lib.rs#L781) |
+| Audio and microphone state are boolean metadata; the agent does not record audio | [`sampler.rs`](crates/agent/src/sampler.rs#L689) · [`audio_idle_suppression_is_opt_in_and_capped_while_mic_guards_call`](crates/agent/src/sampler.rs#L1461) |
+| Android notification events become package/count summaries, not notification content | [`UsageEventReducer.kt`](android/app/src/main/java/com/personaltelemetry/collector/usage/UsageEventReducer.kt#L281) · [`UsageReducerAndPrivacyTest.kt`](android/app/src/test/java/com/personaltelemetry/collector/UsageReducerAndPrivacyTest.kt#L174) |
+| Phone tokens are encrypted with Android Keystore; server device tokens are stored as hashes | [`SettingsStore.kt`](android/app/src/main/java/com/personaltelemetry/collector/data/SettingsStore.kt#L22) · [`devices.rs`](crates/server/src/devices.rs#L75) |
 
 ## Setup today
 
@@ -146,7 +159,7 @@ Provisioning a device prints its bearer token once. Store it directly in the int
 - The Windows backup uses a WAL-safe SQLite snapshot, Restic encryption, and a tested restore. The configured repository is on the same C: drive as the database, so it does not protect against losing that drive.
 - High-frequency laptop samples have a guarded manual pruning command. Automatic pruning is not enabled.
 - Sleep and focus measures are estimates inferred from device events, not medical or diagnostic data.
-- The dashboard is currently intended for a trusted private tailnet. Authentication requirements if a tailnet is shared still need a decision.
+- The dashboard, read APIs, and settings routes do not yet have app-level authentication; `/v1/ingest` does require a device bearer token. Keep the server restricted to your own trusted devices until dashboard/API access control is added.
 - The planned Linux migration needs full-disk encryption, restricted file permissions, and a tested external-drive restore before it holds production data.
 
 ## Project map
