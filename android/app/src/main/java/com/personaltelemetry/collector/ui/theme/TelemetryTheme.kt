@@ -51,49 +51,49 @@ data class TelemetryPalette(
     val errBg: Color,
 )
 
-private val LightSlatePalette = TelemetryPalette(
-    bg = Color(0xFFF1F5F9),          // 60% Cool Mist Slate
+private val LightEspressoPalette = TelemetryPalette(
+    bg = Color(0xFFFBF8F3),          // 60% Soft Oat Cream
     surface = Color(0xFFFFFFFF),     // Elevated white card
-    surfaceHigh = Color(0xFFE2E8F0),
-    border = Color(0xFFCBD5E1),
-    textPrimary = Color(0xFF1E293B), // 30% Deep Navy-Slate
-    textSecondary = Color(0xFF475569),
-    textMuted = Color(0xFF64748B),
-    ok = Color(0xFF059669),
-    okBg = Color(0xFFD1FAE5),
-    cyan = Color(0xFF2563EB),        // 10% Electric Blue accent
-    cyanBg = Color(0xFFDBEAFE),
-    violet = Color(0xFF334155),      // Clean slate (no purple)
-    violetBg = Color(0xFFE2E8F0),
-    indigo = Color(0xFF1D4ED8),
+    surfaceHigh = Color(0xFFF3ECE1),
+    border = Color(0xFFE7DEC8),
+    textPrimary = Color(0xFF2B1E16), // 30% Deep Espresso Brown
+    textSecondary = Color(0xFF6B5647),
+    textMuted = Color(0xFF947E6E),
+    ok = Color(0xFF15803D),          // Forest green (healthy)
+    okBg = Color(0xFFDCFCE7),
+    cyan = Color(0xFFEA580C),        // 10% Vibrant Tangerine
+    cyanBg = Color(0xFFFFEDD5),
+    violet = Color(0xFF574437),      // Warm Espresso Umber (neutral secondary)
+    violetBg = Color(0xFFEFE7DC),
+    indigo = Color(0xFFC2410C),      // Burnt Tangerine
     warn = Color(0xFFD97706),
     warnBg = Color(0xFFFEF3C7),
     err = Color(0xFFDC2626),
     errBg = Color(0xFFFEE2E2),
 )
 
-private val DarkSlatePalette = TelemetryPalette(
-    bg = Color(0xFF0F172A),          // 60% Midnight Navy
-    surface = Color(0xFF1E293B),     // Elevated navy card
-    surfaceHigh = Color(0xFF334155),
-    border = Color(0xFF334155),
-    textPrimary = Color(0xFFF8FAFC), // 30% Soft Ice
-    textSecondary = Color(0xFFCBD5E1),
-    textMuted = Color(0xFF94A3B8),
-    ok = Color(0xFF34D399),
-    okBg = Color(0xFF064E3B),
-    cyan = Color(0xFF3B82F6),        // 10% Electric Blue (dark mode)
-    cyanBg = Color(0xFF1E3A8A),
-    violet = Color(0xFF94A3B8),      // Clean slate (no purple)
-    violetBg = Color(0xFF334155),
-    indigo = Color(0xFF60A5FA),
+private val DarkEspressoPalette = TelemetryPalette(
+    bg = Color(0xFF17120E),          // 60% Dark Espresso
+    surface = Color(0xFF241C16),     // Elevated cocoa card
+    surfaceHigh = Color(0xFF31261E),
+    border = Color(0xFF3A2D23),
+    textPrimary = Color(0xFFF7F2EB), // 30% Warm Linen
+    textSecondary = Color(0xFFC7B9A8),
+    textMuted = Color(0xFF8E7D6C),
+    ok = Color(0xFF4ADE80),
+    okBg = Color(0xFF052E16),
+    cyan = Color(0xFFFB923C),        // 10% Soft Sunset Orange
+    cyanBg = Color(0xFF431407),
+    violet = Color(0xFFD6C7B6),      // Warm Taupe (neutral secondary)
+    violetBg = Color(0xFF2D231B),
+    indigo = Color(0xFFFDBA74),      // Soft Amber
     warn = Color(0xFFFBBF24),
     warnBg = Color(0xFF451A03),
     err = Color(0xFFF87171),
     errBg = Color(0xFF450A0A),
 )
 
-private val LocalTelemetryPalette = staticCompositionLocalOf { DarkSlatePalette }
+private val LocalTelemetryPalette = staticCompositionLocalOf { DarkEspressoPalette }
 
 object TelemetryColors {
     val Bg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.bg
@@ -116,56 +116,56 @@ object TelemetryColors {
     val ErrBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.errBg
 }
 
-private val LightSlateColorScheme = lightColorScheme(
-    primary = LightSlatePalette.cyan,
+private val LightEspressoColorScheme = lightColorScheme(
+    primary = LightEspressoPalette.cyan,
     onPrimary = Color.White,
-    primaryContainer = LightSlatePalette.cyanBg,
-    onPrimaryContainer = LightSlatePalette.cyan,
-    secondary = LightSlatePalette.violet,
+    primaryContainer = LightEspressoPalette.cyanBg,
+    onPrimaryContainer = LightEspressoPalette.cyan,
+    secondary = LightEspressoPalette.violet,
     onSecondary = Color.White,
-    secondaryContainer = LightSlatePalette.violetBg,
-    onSecondaryContainer = LightSlatePalette.violet,
-    tertiary = LightSlatePalette.ok,
+    secondaryContainer = LightEspressoPalette.violetBg,
+    onSecondaryContainer = LightEspressoPalette.violet,
+    tertiary = LightEspressoPalette.ok,
     onTertiary = Color.White,
-    tertiaryContainer = LightSlatePalette.okBg,
-    onTertiaryContainer = LightSlatePalette.ok,
-    background = LightSlatePalette.bg,
-    onBackground = LightSlatePalette.textPrimary,
-    surface = LightSlatePalette.surface,
-    onSurface = LightSlatePalette.textPrimary,
-    surfaceVariant = LightSlatePalette.surfaceHigh,
-    onSurfaceVariant = LightSlatePalette.textSecondary,
-    outline = LightSlatePalette.border,
-    error = LightSlatePalette.err,
+    tertiaryContainer = LightEspressoPalette.okBg,
+    onTertiaryContainer = LightEspressoPalette.ok,
+    background = LightEspressoPalette.bg,
+    onBackground = LightEspressoPalette.textPrimary,
+    surface = LightEspressoPalette.surface,
+    onSurface = LightEspressoPalette.textPrimary,
+    surfaceVariant = LightEspressoPalette.surfaceHigh,
+    onSurfaceVariant = LightEspressoPalette.textSecondary,
+    outline = LightEspressoPalette.border,
+    error = LightEspressoPalette.err,
     onError = Color.White,
-    errorContainer = LightSlatePalette.errBg,
-    onErrorContainer = LightSlatePalette.err,
+    errorContainer = LightEspressoPalette.errBg,
+    onErrorContainer = LightEspressoPalette.err,
 )
 
-private val DarkSlateColorScheme = darkColorScheme(
-    primary = DarkSlatePalette.cyan,
-    onPrimary = Color(0xFF0F172A),
-    primaryContainer = DarkSlatePalette.cyanBg,
-    onPrimaryContainer = DarkSlatePalette.cyan,
-    secondary = DarkSlatePalette.violet,
-    onSecondary = Color(0xFF0F172A),
-    secondaryContainer = DarkSlatePalette.violetBg,
-    onSecondaryContainer = DarkSlatePalette.violet,
-    tertiary = DarkSlatePalette.ok,
+private val DarkEspressoColorScheme = darkColorScheme(
+    primary = DarkEspressoPalette.cyan,
+    onPrimary = Color(0xFF17120E),
+    primaryContainer = DarkEspressoPalette.cyanBg,
+    onPrimaryContainer = DarkEspressoPalette.cyan,
+    secondary = DarkEspressoPalette.violet,
+    onSecondary = Color(0xFF17120E),
+    secondaryContainer = DarkEspressoPalette.violetBg,
+    onSecondaryContainer = DarkEspressoPalette.violet,
+    tertiary = DarkEspressoPalette.ok,
     onTertiary = Color(0xFF052E16),
-    tertiaryContainer = DarkSlatePalette.okBg,
-    onTertiaryContainer = DarkSlatePalette.ok,
-    background = DarkSlatePalette.bg,
-    onBackground = DarkSlatePalette.textPrimary,
-    surface = DarkSlatePalette.surface,
-    onSurface = DarkSlatePalette.textPrimary,
-    surfaceVariant = DarkSlatePalette.surfaceHigh,
-    onSurfaceVariant = DarkSlatePalette.textSecondary,
-    outline = DarkSlatePalette.border,
-    error = DarkSlatePalette.err,
+    tertiaryContainer = DarkEspressoPalette.okBg,
+    onTertiaryContainer = DarkEspressoPalette.ok,
+    background = DarkEspressoPalette.bg,
+    onBackground = DarkEspressoPalette.textPrimary,
+    surface = DarkEspressoPalette.surface,
+    onSurface = DarkEspressoPalette.textPrimary,
+    surfaceVariant = DarkEspressoPalette.surfaceHigh,
+    onSurfaceVariant = DarkEspressoPalette.textSecondary,
+    outline = DarkEspressoPalette.border,
+    error = DarkEspressoPalette.err,
     onError = Color(0xFF450A0A),
-    errorContainer = DarkSlatePalette.errBg,
-    onErrorContainer = DarkSlatePalette.err,
+    errorContainer = DarkEspressoPalette.errBg,
+    onErrorContainer = DarkEspressoPalette.err,
 )
 
 @Composable
@@ -173,8 +173,8 @@ fun TelemetryTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) DarkSlatePalette else LightSlatePalette
-    val scheme = if (darkTheme) DarkSlateColorScheme else LightSlateColorScheme
+    val palette = if (darkTheme) DarkEspressoPalette else LightEspressoPalette
+    val scheme = if (darkTheme) DarkEspressoColorScheme else LightEspressoColorScheme
     CompositionLocalProvider(LocalTelemetryPalette provides palette) {
         MaterialTheme(
             colorScheme = scheme,
