@@ -20,7 +20,7 @@ use crate::{
         EventQuery, GapKind, HubRichOverview, MergedEvent, MusicSummary, StepsSummary,
         TimelineItem,
     },
-    sleep::SleepSummaryResponse,
+    sleep::{self, SleepOverrideDecision, SleepSummaryResponse},
 };
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
@@ -371,6 +371,8 @@ pub struct DashboardQuery {
     pub device: Option<String>,
     #[serde(default)]
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub include_sleep_listens: Option<bool>,
 }
 
 /// `GET /static/htmx.min.js` — serves the locally vendored htmx bundle from binary memory.
@@ -424,21 +426,21 @@ pub async fn index(
         ..Default::default()
     };
 
+    let include_sleep_listens = query.include_sleep_listens.unwrap_or(false);
+
     let (
         insights,
         devices_list,
         rich,
-        music_summary,
         steps_summary,
         connectors,
         coverage,
         events,
         sources,
     ) = tokio::try_join!(
-        queries::get_day_insights(&pool, query.day.as_deref()),
+        queries::get_day_insights_opts(&pool, query.day.as_deref(), include_sleep_listens),
         queries::list_device_views(&pool),
         queries::get_hub_rich_overview(&pool),
-        queries::get_music_summary(&pool),
         queries::get_steps_summary(&pool),
         queries::list_connectors(&pool),
         queries::list_coverage(&pool, &cov_q),
@@ -452,17 +454,19 @@ pub async fn index(
         to_utc_ms: Some(insights.day_end_utc_ms),
         ..Default::default()
     };
-    let ((doom_cfg, doom_sessions), cross_analytics) = tokio::try_join!(
+    let (music_summary, (doom_cfg, doom_sessions), cross_analytics) = tokio::try_join!(
+        queries::get_music_summary_opts(&pool, &insights.sleep_summary.nights, include_sleep_listens),
         async {
             doomscroll::detect_doomscroll_sessions(&pool, &doom_q)
                 .await
                 .map_err(|e| sqlx::Error::Protocol(e.to_string()))
         },
-        analytics::compute_cross_signal_analytics_with_sleep(
+        analytics::compute_cross_signal_analytics_with_sleep_opts(
             &pool,
             query.day.as_deref(),
             14,
             &insights.sleep_summary,
+            include_sleep_listens,
         ),
     )
     .map_err(internal_err)?;
@@ -519,6 +523,47 @@ pub async fn events_partial(
     Ok(Html(
         render_timeline_list(&timeline_items, events.len()).into_string(),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SleepOverrideForm {
+    pub block_key: String,
+    pub decision: String,
+    #[serde(default)]
+    pub day: Option<String>,
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+/// `POST /sleep/override` — saves `"Were you asleep? Yes / No"` answer in `sleep_overrides`.
+pub async fn update_sleep_override(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Form(form): Form<SleepOverrideForm>,
+) -> Result<Redirect, Response> {
+    verify_same_origin(&headers)?;
+    let key = form.block_key.trim();
+    if !(key.starts_with("idle:") || key.starts_with("off:")) {
+        return Err((StatusCode::BAD_REQUEST, "invalid sleep block key").into_response());
+    }
+    let decision = match form.decision.trim().to_ascii_lowercase().as_str() {
+        "confirmed" | "yes" => SleepOverrideDecision::Confirmed,
+        "rejected" | "no" => SleepOverrideDecision::Rejected,
+        _ => return Err((StatusCode::BAD_REQUEST, "decision must be confirmed or rejected").into_response()),
+    };
+    sleep::set_sleep_override(&pool, key, decision, None, None)
+        .await
+        .map_err(internal_err)?;
+
+    let tab = match form.tab.as_deref().map(str::trim) {
+        Some("timeline" | "health" | "settings" | "overview") => form.tab.as_deref().unwrap_or("overview"),
+        _ => "overview",
+    };
+    let dest = match form.day.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => format!("/?tab={tab}&day={d}"),
+        None => format!("/?tab={tab}"),
+    };
+    Ok(Redirect::to(&dest))
 }
 
 #[derive(Debug, Deserialize)]
@@ -770,6 +815,61 @@ fn render_overview_tab(
         section class="narrative-card" {
             div class="narrative-eyebrow" { "Daily Digest · " (insights.day) }
             p class="narrative-text" { (narrative) }
+        }
+
+        @if !sleep.idle_suspected.is_empty() {
+            section class="card" style="margin-bottom:1.1rem;border-color:rgba(246,173,85,0.35);" {
+                div class="section-head" {
+                    span class="section-title" { "Idle-Screen Check" }
+                    span class="pill pill-amber" { (sleep.idle_suspected.len()) " flagged" }
+                }
+                div class="app-bars" {
+                    @for blk in &sleep.idle_suspected {
+                        div class="doom-session" style="display:flex;justify-content:space-between;align-items:center;gap:0.8rem;flex-wrap:wrap;" {
+                            div {
+                                strong { "Were you asleep? · " (blk.app) }
+                                " · "
+                                (format_local_time(blk.app_start_utc_ms, blk.tz_offset_secs))
+                                " → "
+                                (format_local_time(blk.end_utc_ms, blk.tz_offset_secs))
+                                " (est. sleep from "
+                                (format_local_time(blk.start_utc_ms, blk.tz_offset_secs))
+                                ")"
+                                @if blk.status != "pending" {
+                                    " "
+                                    span class=(if blk.status == "confirmed" { "pill pill-teal" } else { "pill" }) {
+                                        (blk.status)
+                                    }
+                                }
+                            }
+                            div style="display:flex;gap:0.45rem;align-items:center;" {
+                                @if blk.status != "confirmed" {
+                                    form method="post" action="/sleep/override" style="margin:0;" {
+                                        input type="hidden" name="block_key" value=(blk.block_key);
+                                        input type="hidden" name="decision" value="confirmed";
+                                        input type="hidden" name="day" value=(insights.day);
+                                        input type="hidden" name="tab" value="overview";
+                                        button type="submit" style="background:var(--teal-bg);color:var(--teal);border:1px solid rgba(94,234,212,0.35);" {
+                                            "Yes, asleep"
+                                        }
+                                    }
+                                }
+                                @if blk.status != "rejected" {
+                                    form method="post" action="/sleep/override" style="margin:0;" {
+                                        input type="hidden" name="block_key" value=(blk.block_key);
+                                        input type="hidden" name="decision" value="rejected";
+                                        input type="hidden" name="day" value=(insights.day);
+                                        input type="hidden" name="tab" value="overview";
+                                        button type="submit" style="background:var(--surface-2);color:var(--text-dim);border:1px solid var(--border);" {
+                                            "No, awake"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Headline Wellness & Activity KPI Cards + 7-Day Trend Sparklines
@@ -1318,13 +1418,22 @@ fn render_coverage_summary(coverage: &[CoverageView]) -> Markup {
     }
 }
 
+fn music_has_asleep_filter_ui(insights: &DayInsights, summary: &MusicSummary) -> bool {
+    summary.include_sleep_listens
+        || summary.likely_asleep_excluded > 0
+        || insights.music_likely_asleep_day > 0
+}
+
 fn render_music_summary(
     insights: &DayInsights,
     summary: &MusicSummary,
     connectors: &[ConnectorView],
 ) -> Markup {
     let lb = connectors.iter().find(|c| c.connector == "listenbrainz");
-    if summary.total_listens == 0 && lb.is_none() {
+    if summary.total_listens == 0
+        && lb.is_none()
+        && !music_has_asleep_filter_ui(insights, summary)
+    {
         return html! {
             article class="card kpi-card" {
                 div class="kpi-top" {
@@ -1364,6 +1473,19 @@ fn render_music_summary(
             div class="kpi-sub" {
                 (summary.listens_last_24h) " last 24h · "
                 a href="/?tab=timeline&source=listenbrainz" { "Show music timeline" }
+                @if music_has_asleep_filter_ui(insights, summary) {
+                    " · "
+                    @if summary.include_sleep_listens {
+                        a href=(format!("/?tab=overview&day={}&include_sleep_listens=false", insights.day)) {
+                            "Exclude asleep tracks"
+                        }
+                    } @else {
+                        (insights.music_likely_asleep_day) " asleep excluded · "
+                        a href=(format!("/?tab=overview&day={}&include_sleep_listens=true", insights.day)) {
+                            "Include asleep"
+                        }
+                    }
+                }
                 @if let Some((track, artist)) = insights.music_recent_tracks.first() {
                     div style="margin-top:0.2rem;color:var(--text-dim);" {
                         "Latest: " (track) " — " (artist)
@@ -1795,6 +1917,114 @@ mod tests {
         assert_eq!(r_ok.status(), StatusCode::SEE_OTHER);
         let cfg = doomscroll::load_saved_config(&pool).await.unwrap().unwrap();
         assert_eq!(cfg.threshold_mins, 15);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn post_sleep_override_and_music_sleep_toggle_work_with_csrf_guard() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "telemetry_dashboard_sleep_ui_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::open_pool(&path).await.unwrap();
+        let app = build_router(pool.clone());
+
+        let evil = Request::builder()
+            .method("POST")
+            .uri("/sleep/override")
+            .header(header::HOST, "100.75.204.81:8080")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::from("block_key=idle:100:200&decision=confirmed"))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(evil).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri("/sleep/override")
+            .header(header::HOST, "100.75.204.81:8080")
+            .header(header::ORIGIN, "http://100.75.204.81:8080")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("block_key=idle:100:200&decision=confirmed&day=2026-11-08"))
+            .unwrap();
+        let ok_res = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_res.status(), StatusCode::SEE_OTHER);
+
+        let phone = crate::devices::create_device(&pool, "a33-ui", telemetry_core::DeviceKind::Phone)
+            .await
+            .unwrap();
+        let now = crate::devices::now_utc_ms();
+        // Anchor to yesterday overnight (23:00..06:30 UTC) so test never depends on current wall-clock hour.
+        let yesterday_midnight = ((now / 86_400_000) - 1) * 86_400_000;
+        let off = yesterday_midnight - 3_600_000;
+        let wake = yesterday_midnight + 23_400_000;
+        let asleep_listen = yesterday_midnight + 3_600_000;
+        let y_day = time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(yesterday_midnight) * 1_000_000,
+        )
+        .unwrap()
+        .date()
+        .to_string();
+        sqlx::query("INSERT INTO raw_events (id, device_id, epoch, seq, source, external_id, payload, received_at_utc_ms) VALUES ('r1', ?, 'e', 1, 'phone', NULL, '{}', ?), ('r2', ?, 'e', 2, 'phone', NULL, '{}', ?), ('rl1', NULL, NULL, NULL, 'listenbrainz', 'ext1', '{}', ?);")
+            .bind(&phone.id).bind(now)
+            .bind(&phone.id).bind(now)
+            .bind(now)
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms) VALUES
+            ('e1', 'r1', ?, 'e', 1, 'phone', 'screen_state', NULL, ?, ?, 0, NULL, '{\"state\":\"screen_off\"}', ?),
+            ('e2', 'r2', ?, 'e', 2, 'phone', 'screen_state', NULL, ?, ?, 0, NULL, '{\"state\":\"screen_on\"}', ?),
+            ('el1', 'rl1', NULL, NULL, NULL, 'listenbrainz', 'listen', 'ext1', ?, ?, 0, NULL, '{\"track_name\":\"Night Track\",\"artist_name\":\"Sleep Artist\"}', ?);")
+            .bind(&phone.id).bind(off).bind(off).bind(now)
+            .bind(&phone.id).bind(wake).bind(wake).bind(now)
+            .bind(asleep_listen).bind(asleep_listen).bind(now)
+            .execute(&pool).await.unwrap();
+
+        let page_excluded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?day={y_day}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html_excluded = String::from_utf8(
+            axum::body::to_bytes(page_excluded.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html_excluded.contains("Include asleep"));
+        assert!(!html_excluded.contains("Sleep Artist (1)"));
+
+        let page_included = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?day={y_day}&include_sleep_listens=true"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html_included = String::from_utf8(
+            axum::body::to_bytes(page_included.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html_included.contains("Exclude asleep tracks"));
+        assert!(html_included.contains("Sleep Artist (1)"));
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

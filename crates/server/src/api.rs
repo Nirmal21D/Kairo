@@ -135,10 +135,11 @@ pub async fn get_analytics(
     State(pool): State<SqlitePool>,
     Query(filter): Query<AnalyticsQuery>,
 ) -> Result<Json<AnalyticsSummaryResponse>, ApiError> {
-    let summary = analytics::compute_cross_signal_analytics(
+    let summary = analytics::compute_cross_signal_analytics_opts(
         &pool,
         filter.day.as_deref(),
         filter.days.unwrap_or(14),
+        filter.include_sleep_listens.unwrap_or(false),
     )
     .await?;
     Ok(Json(summary))

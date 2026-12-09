@@ -178,6 +178,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/", get(dashboard::index))
         .route("/partials/events", get(dashboard::events_partial))
         .route("/settings/doomscroll", post(dashboard::update_doomscroll_settings))
+        .route("/sleep/override", post(dashboard::update_sleep_override))
         .route("/static/htmx.min.js", get(dashboard::htmx_js))
         .route("/health", get(health))
         .route(

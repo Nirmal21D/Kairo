@@ -9,6 +9,11 @@ use crate::devices;
 
 const MIN_SLEEP_MS: i64 = 3 * 3_600_000;
 const MERGE_OFF_GAP_MS: i64 = 60_000;
+const WAKE_BRIDGE_MAX_GAP_MS: i64 = 15 * 60_000;
+const BRIDGE_MIN_OFF_MS: i64 = 30 * 60_000;
+const IDLE_SUSPECTED_MIN_MS: i64 = 60 * 60_000;
+const IDLE_GRACE_MS: i64 = 15 * 60_000;
+const CHARGING_START_WINDOW_MS: i64 = 15 * 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferredSleepNight {
@@ -61,6 +66,7 @@ pub struct CoalescedPhoneSession {
     pub chunk_count: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaggedListen {
     pub start_utc_ms: i64,
@@ -99,6 +105,139 @@ struct Span {
     tz: i32,
 }
 
+#[derive(Debug, Clone)]
+struct SleepSegment {
+    start: i64,
+    end: i64,
+    tz: i32,
+    is_confirmed_idle: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BridgedSleepGroup {
+    start: i64,
+    end: i64,
+    tz: i32,
+    net_ms: i64,
+    has_confirmed_idle: bool,
+}
+
+fn build_bridged_sleep_groups(
+    segments: Vec<SleepSegment>,
+    active_laptop_blocks: &[(i64, i64)],
+) -> Vec<BridgedSleepGroup> {
+    let mut eligible: Vec<SleepSegment> = segments
+        .into_iter()
+        .filter(|s| s.is_confirmed_idle || (s.end - s.start) >= BRIDGE_MIN_OFF_MS)
+        .collect();
+    eligible.sort_by_key(|s| (s.start, s.end));
+
+    let mut groups: Vec<BridgedSleepGroup> = Vec::new();
+    for seg in eligible {
+        let seg_dur = seg.end - seg.start;
+        if seg_dur <= 0 {
+            continue;
+        }
+        let can_bridge = match groups.last() {
+            Some(prev) => {
+                let gap = seg.start - prev.end;
+                gap <= WAKE_BRIDGE_MAX_GAP_MS
+                    && !active_laptop_blocks
+                        .iter()
+                        .any(|&(ls, le)| ls < seg.start && le > prev.end)
+            }
+            None => false,
+        };
+        if can_bridge {
+            if let Some(prev) = groups.last_mut() {
+                if seg.start >= prev.end {
+                    prev.net_ms += seg_dur;
+                } else if seg.end > prev.end {
+                    prev.net_ms += seg.end - prev.end;
+                }
+                prev.end = prev.end.max(seg.end);
+                prev.tz = seg.tz;
+                prev.has_confirmed_idle |= seg.is_confirmed_idle;
+            }
+        } else {
+            groups.push(BridgedSleepGroup {
+                start: seg.start,
+                end: seg.end,
+                tz: seg.tz,
+                net_ms: seg_dur,
+                has_confirmed_idle: seg.is_confirmed_idle,
+            });
+        }
+    }
+    groups
+}
+
+#[derive(Debug, Clone)]
+struct SleepOverrideRow {
+    decision: String,
+    custom_start_utc_ms: Option<i64>,
+    custom_end_utc_ms: Option<i64>,
+}
+
+#[derive(Debug, FromRow)]
+struct RawSleepOverrideRow {
+    block_key: String,
+    decision: String,
+    custom_start_utc_ms: Option<i64>,
+    custom_end_utc_ms: Option<i64>,
+}
+
+async fn load_sleep_overrides(pool: &SqlitePool) -> Result<HashMap<String, SleepOverrideRow>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, RawSleepOverrideRow>(
+        "SELECT block_key, decision, custom_start_utc_ms, custom_end_utc_ms FROM sleep_overrides;",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.block_key,
+                SleepOverrideRow {
+                    decision: r.decision,
+                    custom_start_utc_ms: r.custom_start_utc_ms,
+                    custom_end_utc_ms: r.custom_end_utc_ms,
+                },
+            )
+        })
+        .collect())
+}
+
+fn is_charging_for_idle_block(
+    battery_samples: &[(i64, bool, Option<i64>)],
+    app_start: i64,
+    block_end: i64,
+) -> bool {
+    let start_deadline = app_start.saturating_add(CHARGING_START_WINDOW_MS);
+    let prior_plugged = battery_samples
+        .iter()
+        .rev()
+        .find(|&&(ts, _, _)| ts <= app_start)
+        .is_some_and(|&(_, chg, pct)| chg || pct == Some(100));
+
+    let anchor_ts = if prior_plugged {
+        Some(app_start)
+    } else {
+        battery_samples
+            .iter()
+            .find(|&&(ts, chg, pct)| ts >= app_start && ts <= start_deadline && (chg || pct == Some(100)))
+            .map(|&(ts, _, _)| ts)
+    };
+
+    let Some(anchor) = anchor_ts else {
+        return false;
+    };
+
+    !battery_samples
+        .iter()
+        .any(|&(ts, chg, pct)| ts > anchor && ts <= block_end && !chg && pct != Some(100))
+}
+
 /// Infers approximate overnight sleep windows purely from phone `screen_state`
 /// (`screen_off`/`locked` -> `screen_on`/`unlocked`) stretches >= 3h where no
 /// phone foreground session (>60s) or active (`idle != true`) laptop `app_focus` (>60s) overlaps.
@@ -133,14 +272,28 @@ pub async fn compute_inferred_sleep_at(
     let mut off_spans: Vec<Span> = Vec::new();
     let mut open_off: Option<(i64, i32)> = None;
     let mut active_blocks: Vec<(i64, i64)> = Vec::new();
+    let mut active_laptop_blocks: Vec<(i64, i64)> = Vec::new();
     let mut charging_points: Vec<i64> = Vec::new();
+    let mut battery_samples: Vec<(i64, bool, Option<i64>)> = Vec::new();
+    let mut phone_chunks: Vec<RawPhoneSessionChunk> = Vec::new();
+    let mut unlock_points: Vec<i64> = Vec::new();
 
     for row in rows {
+        let meta = serde_json::from_str::<Value>(&row.metadata).ok();
         match row.kind.as_str() {
             "screen_state" => {
-                let state = serde_json::from_str::<Value>(&row.metadata)
-                    .ok()
+                let state = meta
+                    .as_ref()
                     .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_owned));
+                phone_chunks.push(RawPhoneSessionChunk {
+                    kind: "screen_state".to_owned(),
+                    start_utc_ms: row.start_utc_ms,
+                    end_utc_ms: row.end_utc_ms,
+                    tz_offset_secs: row.tz_offset_secs,
+                    session_id: None,
+                    app: None,
+                    closed_reason: state.clone(),
+                });
                 match state.as_deref() {
                     Some("screen_off" | "locked") => {
                         if open_off.is_none() {
@@ -148,6 +301,9 @@ pub async fn compute_inferred_sleep_at(
                         }
                     }
                     Some("screen_on" | "unlocked") => {
+                        if state.as_deref() == Some("unlocked") {
+                            unlock_points.push(row.start_utc_ms);
+                        }
                         if let Some((s, tz)) = open_off.take()
                             && row.start_utc_ms > s
                         {
@@ -162,24 +318,44 @@ pub async fn compute_inferred_sleep_at(
                 }
             }
             "screen_session" => {
+                phone_chunks.push(RawPhoneSessionChunk {
+                    kind: "screen_session".to_owned(),
+                    start_utc_ms: row.start_utc_ms,
+                    end_utc_ms: row.end_utc_ms,
+                    tz_offset_secs: row.tz_offset_secs,
+                    session_id: meta
+                        .as_ref()
+                        .and_then(|v| v.get("session_id").and_then(Value::as_str).map(str::to_owned)),
+                    app: meta
+                        .as_ref()
+                        .and_then(|v| v.get("app").and_then(Value::as_str).map(str::to_owned)),
+                    closed_reason: meta
+                        .as_ref()
+                        .and_then(|v| v.get("closed_reason").and_then(Value::as_str).map(str::to_owned)),
+                });
                 if row.end_utc_ms - row.start_utc_ms > 60_000 {
                     active_blocks.push((row.start_utc_ms, row.end_utc_ms));
                 }
             }
             "app_focus" => {
-                let is_idle = serde_json::from_str::<Value>(&row.metadata)
-                    .ok()
+                let is_idle = meta
+                    .as_ref()
                     .and_then(|v| v.get("idle").and_then(Value::as_bool))
                     .unwrap_or(false);
                 if !is_idle && row.end_utc_ms - row.start_utc_ms > 60_000 {
                     active_blocks.push((row.start_utc_ms, row.end_utc_ms));
+                    active_laptop_blocks.push((row.start_utc_ms, row.end_utc_ms));
                 }
             }
             "battery_sample" => {
-                let is_chg = serde_json::from_str::<Value>(&row.metadata)
-                    .ok()
+                let is_chg = meta
+                    .as_ref()
                     .and_then(|v| v.get("is_charging").and_then(Value::as_bool))
                     .unwrap_or(false);
+                let pct = meta
+                    .as_ref()
+                    .and_then(|v| v.get("battery_pct").and_then(Value::as_i64));
+                battery_samples.push((row.start_utc_ms, is_chg, pct));
                 if is_chg {
                     charging_points.push(row.start_utc_ms);
                 }
@@ -188,11 +364,17 @@ pub async fn compute_inferred_sleep_at(
         }
     }
 
-    // Merge contiguous off/lock spans with tiny <= 60s boundary noise.
+    let overrides = load_sleep_overrides(pool).await?;
+
+    // Merge contiguous off/lock spans with tiny <= 60s boundary noise,
+    // except across explicit user unlocks (which count as real wake interruptions).
     let mut merged_off: Vec<Span> = Vec::new();
     for sp in off_spans {
         if let Some(last) = merged_off.last_mut()
             && sp.start <= last.end + MERGE_OFF_GAP_MS
+            && !unlock_points
+                .iter()
+                .any(|&u| u >= last.end && u <= sp.start)
         {
             last.end = last.end.max(sp.end);
         } else {
@@ -227,20 +409,110 @@ pub async fn compute_inferred_sleep_at(
         quiet_spans = next;
     }
 
+    // Detect unlocked night sessions (>= 60m, started 22:00..06:00 local time, charging, no unlocks/laptop use)
+    // as prompt-only `idle_suspected` candidates. Only user-confirmed ("confirmed") blocks count as sleep.
+    let mut idle_suspected: Vec<IdleSuspectedBlock> = Vec::new();
+    let mut confirmed_idle_spans: Vec<Span> = Vec::new();
+    for sess in coalesce_phone_sessions(&phone_chunks) {
+        if sess.end_utc_ms - sess.start_utc_ms < IDLE_SUSPECTED_MIN_MS {
+            continue;
+        }
+        let offset = UtcOffset::from_whole_seconds(sess.tz_offset_secs).unwrap_or(UtcOffset::UTC);
+        let Some(start_local) = local_dt(sess.start_utc_ms, offset) else {
+            continue;
+        };
+        let start_hr = start_local.hour();
+        if !(start_hr >= 22 || start_hr < 6) {
+            continue;
+        }
+        if unlock_points
+            .iter()
+            .any(|&ts| ts > sess.start_utc_ms && ts < sess.end_utc_ms)
+        {
+            continue;
+        }
+        if active_laptop_blocks
+            .iter()
+            .any(|&(ls, le)| ls < sess.end_utc_ms && le > sess.start_utc_ms)
+        {
+            continue;
+        }
+        if !is_charging_for_idle_block(&battery_samples, sess.start_utc_ms, sess.end_utc_ms) {
+            continue;
+        }
+
+        let block_key = format!("idle:{}:{}", sess.start_utc_ms, sess.end_utc_ms);
+        let default_start = (sess.start_utc_ms + IDLE_GRACE_MS).min(sess.end_utc_ms);
+        let ov = overrides.get(&block_key);
+        let status = ov
+            .map(|o| o.decision.clone())
+            .unwrap_or_else(|| "pending".to_owned());
+        let est_start = ov
+            .and_then(|o| o.custom_start_utc_ms)
+            .unwrap_or(default_start)
+            .clamp(sess.start_utc_ms, sess.end_utc_ms);
+        let est_end = ov
+            .and_then(|o| o.custom_end_utc_ms)
+            .unwrap_or(sess.end_utc_ms)
+            .max(est_start);
+
+        if status == "confirmed" && est_end > est_start {
+            confirmed_idle_spans.push(Span {
+                start: est_start,
+                end: est_end,
+                tz: sess.tz_offset_secs,
+            });
+        }
+
+        idle_suspected.push(IdleSuspectedBlock {
+            block_key,
+            app: sess.app,
+            app_start_utc_ms: sess.start_utc_ms,
+            start_utc_ms: est_start,
+            end_utc_ms: est_end,
+            tz_offset_secs: sess.tz_offset_secs,
+            charging: true,
+            status,
+        });
+    }
+
+    // Combine eligible screen-off spans (>= 30m) and user-confirmed idle spans,
+    // bridging <= 15m wake gaps with no active laptop input and keeping net sleep exact.
+    let all_segments: Vec<SleepSegment> = quiet_spans
+        .into_iter()
+        .map(|s| SleepSegment {
+            start: s.start,
+            end: s.end,
+            tz: s.tz,
+            is_confirmed_idle: false,
+        })
+        .chain(confirmed_idle_spans.into_iter().map(|s| SleepSegment {
+            start: s.start,
+            end: s.end,
+            tz: s.tz,
+            is_confirmed_idle: true,
+        }))
+        .collect();
+
+    let bridged_groups = build_bridged_sleep_groups(all_segments, &active_laptop_blocks);
+
     // Keep stretches >= 3h ending in overnight/morning hours (local hour < 14 or started >= 19).
     let mut best_by_wake_day: BTreeMap<String, InferredSleepNight> = BTreeMap::new();
     let mut seen_days: HashMap<String, i64> = HashMap::new();
 
-    for sp in quiet_spans {
-        let dur_ms = sp.end - sp.start;
-        if dur_ms < MIN_SLEEP_MS {
+    for grp in bridged_groups {
+        if grp.net_ms < MIN_SLEEP_MS {
             continue;
         }
-        let offset = UtcOffset::from_whole_seconds(sp.tz).unwrap_or(UtcOffset::UTC);
-        let Some(start_local) = local_dt(sp.start, offset) else {
+        let off_key = format!("off:{}:{}", grp.start, grp.end);
+        if overrides.get(&off_key).is_some_and(|o| o.decision == "rejected") {
+            continue;
+        }
+        let offset = UtcOffset::from_whole_seconds(grp.tz).unwrap_or(UtcOffset::UTC);
+        let Some(start_local) = local_dt(grp.start, offset) else {
             continue;
         };
-        let Some(wake_local) = local_dt(sp.end, offset) else {
+        let Some(wake_local) = local_dt(grp.end, offset) else {
             continue;
         };
 
@@ -252,10 +524,13 @@ pub async fn compute_inferred_sleep_at(
         }
 
         let wake_day = wake_local.date().to_string();
-        let charging_during = charging_points
-            .iter()
-            .any(|&ts| ts >= sp.start && ts <= sp.end);
-        let confidence = if charging_during && dur_ms >= 5 * 3_600_000 {
+        let charging_during = grp.has_confirmed_idle
+            || charging_points
+                .iter()
+                .any(|&ts| ts >= grp.start && ts <= grp.end);
+        let confidence = if grp.has_confirmed_idle {
+            "confirmed (idle-screen + charging)".to_owned()
+        } else if charging_during && grp.net_ms >= 5 * 3_600_000 {
             "medium (screen-off + charging)".to_owned()
         } else {
             "estimate (screen-off only)".to_owned()
@@ -263,17 +538,17 @@ pub async fn compute_inferred_sleep_at(
 
         let replace = seen_days
             .get(&wake_day)
-            .is_none_or(|&prev| dur_ms > prev);
+            .is_none_or(|&prev| grp.net_ms > prev);
         if replace {
-            seen_days.insert(wake_day.clone(), dur_ms);
+            seen_days.insert(wake_day.clone(), grp.net_ms);
             best_by_wake_day.insert(
                 wake_day.clone(),
                 InferredSleepNight {
                     wake_day,
-                    sleep_start_utc_ms: sp.start,
-                    wake_utc_ms: sp.end,
-                    tz_offset_secs: sp.tz,
-                    duration_secs: dur_ms / 1000,
+                    sleep_start_utc_ms: grp.start,
+                    wake_utc_ms: grp.end,
+                    tz_offset_secs: grp.tz,
+                    duration_secs: grp.net_ms / 1000,
                     charging_during,
                     confidence,
                 },
@@ -295,47 +570,148 @@ pub async fn compute_inferred_sleep_at(
         avg_sleep_secs,
         disclaimer: "Rough estimate inferred from overnight phone screen-off stretches with no laptop activity.".to_owned(),
         nights,
-        idle_suspected: Vec::new(),
+        idle_suspected,
     })
 }
 
-/// Placeholder stub (unimplemented): preserves each `screen_session` chunk unmerged.
+/// Coalesces contiguous `screen_session` chunks sharing the same `session_id` and `app`
+/// across `"flush"` boundaries, breaking whenever `screen_off`, `locked`, `app_switch`,
+/// or a different `session_id` / `app` intervenes.
 pub fn coalesce_phone_sessions(events: &[RawPhoneSessionChunk]) -> Vec<CoalescedPhoneSession> {
-    events
-        .iter()
-        .filter(|e| e.kind == "screen_session")
-        .map(|e| CoalescedPhoneSession {
-            session_id: e.session_id.clone().unwrap_or_default(),
-            app: e.app.clone().unwrap_or_else(|| "app".to_owned()),
-            start_utc_ms: e.start_utc_ms,
-            end_utc_ms: e.end_utc_ms,
-            tz_offset_secs: e.tz_offset_secs,
-            closed_reason: e.closed_reason.clone(),
-            chunk_count: 1,
-        })
-        .collect()
+    let mut ordered: Vec<&RawPhoneSessionChunk> = events.iter().collect();
+    ordered.sort_by_key(|e| (e.start_utc_ms, e.kind.as_str() != "screen_state"));
+
+    let mut out: Vec<CoalescedPhoneSession> = Vec::new();
+    let mut cur: Option<CoalescedPhoneSession> = None;
+
+    for ev in ordered {
+        match ev.kind.as_str() {
+            "screen_state" => {
+                if matches!(ev.closed_reason.as_deref(), Some("screen_off" | "locked"))
+                    && let Some(finished) = cur.take()
+                {
+                    out.push(finished);
+                }
+            }
+            "screen_session" => {
+                let sid = ev.session_id.as_deref().unwrap_or("").to_owned();
+                let app = ev.app.as_deref().unwrap_or("app").to_owned();
+                let can_merge = match cur.as_ref() {
+                    Some(prev) => {
+                        !sid.is_empty()
+                            && prev.session_id == sid
+                            && prev.app == app
+                            && prev.closed_reason.as_deref() == Some("flush")
+                            && ev.start_utc_ms <= prev.end_utc_ms + 2_000
+                    }
+                    None => false,
+                };
+                if can_merge {
+                    if let Some(prev) = cur.as_mut() {
+                        prev.end_utc_ms = prev.end_utc_ms.max(ev.end_utc_ms);
+                        prev.closed_reason = ev.closed_reason.clone();
+                        prev.chunk_count += 1;
+                    }
+                } else {
+                    if let Some(finished) = cur.take() {
+                        out.push(finished);
+                    }
+                    cur = Some(CoalescedPhoneSession {
+                        session_id: sid,
+                        app,
+                        start_utc_ms: ev.start_utc_ms,
+                        end_utc_ms: ev.end_utc_ms,
+                        tz_offset_secs: ev.tz_offset_secs,
+                        closed_reason: ev.closed_reason.clone(),
+                        chunk_count: 1,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(finished) = cur {
+        out.push(finished);
+    }
+    out
 }
 
-/// Placeholder stub (unimplemented): stores nothing yet.
+/// Records user ground truth (`confirmed` / `rejected`) for a sleep or idle-suspected block.
 pub async fn set_sleep_override(
-    _pool: &SqlitePool,
-    _block_key: &str,
-    _decision: SleepOverrideDecision,
-    _custom_start_utc_ms: Option<i64>,
-    _custom_end_utc_ms: Option<i64>,
+    pool: &SqlitePool,
+    block_key: &str,
+    decision: SleepOverrideDecision,
+    custom_start_utc_ms: Option<i64>,
+    custom_end_utc_ms: Option<i64>,
 ) -> Result<(), sqlx::Error> {
+    let decision_str = match decision {
+        SleepOverrideDecision::Confirmed => "confirmed",
+        SleepOverrideDecision::Rejected => "rejected",
+    };
+    let now = devices::now_utc_ms();
+    sqlx::query(
+        "INSERT INTO sleep_overrides (block_key, decision, custom_start_utc_ms, custom_end_utc_ms, updated_at_utc_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(block_key) DO UPDATE SET
+            decision = excluded.decision,
+            custom_start_utc_ms = COALESCE(excluded.custom_start_utc_ms, sleep_overrides.custom_start_utc_ms),
+            custom_end_utc_ms = COALESCE(excluded.custom_end_utc_ms, sleep_overrides.custom_end_utc_ms),
+            updated_at_utc_ms = excluded.updated_at_utc_ms;",
+    )
+    .bind(block_key)
+    .bind(decision_str)
+    .bind(custom_start_utc_ms)
+    .bind(custom_end_utc_ms)
+    .bind(now)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// Placeholder stub (unimplemented): returns empty list until likely_asleep derivation lands.
+/// Returns `true` when `ts_utc_ms` falls within any confirmed or screen-off inferred sleep window.
+pub fn is_likely_asleep_timestamp(ts_utc_ms: i64, nights: &[InferredSleepNight]) -> bool {
+    nights
+        .iter()
+        .any(|n| ts_utc_ms >= n.sleep_start_utc_ms && ts_utc_ms <= n.wake_utc_ms)
+}
+
+#[cfg(test)]
+/// Classifies `listen` events in `[since_ms, until_ms]` as `likely_asleep` against
+/// derived sleep intervals (`sleep.nights`), excluding `likely_asleep` tracks when
+/// `include_sleep_listens == false`.
 pub async fn classify_listens_for_sleep(
-    _pool: &SqlitePool,
-    _since_ms: i64,
-    _until_ms: i64,
-    _sleep: &SleepSummaryResponse,
-    _include_sleep_listens: bool,
+    pool: &SqlitePool,
+    since_ms: i64,
+    until_ms: i64,
+    sleep: &SleepSummaryResponse,
+    include_sleep_listens: bool,
 ) -> Result<Vec<TaggedListen>, sqlx::Error> {
-    Ok(Vec::new())
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT start_utc_ms FROM events
+         WHERE kind = 'listen'
+           AND start_utc_ms >= ? AND start_utc_ms <= ?
+         ORDER BY start_utc_ms ASC, id ASC;",
+    )
+    .bind(since_ms)
+    .bind(until_ms)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(ts,)| {
+            let likely_asleep = is_likely_asleep_timestamp(ts, &sleep.nights);
+            if !include_sleep_listens && likely_asleep {
+                None
+            } else {
+                Some(TaggedListen {
+                    start_utc_ms: ts,
+                    likely_asleep,
+                })
+            }
+        })
+        .collect())
 }
 
 fn local_dt(utc_ms: i64, offset: UtcOffset) -> Option<OffsetDateTime> {

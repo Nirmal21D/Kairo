@@ -22,6 +22,8 @@ pub struct AnalyticsQuery {
     pub day: Option<String>,
     #[serde(default)]
     pub days: Option<i64>,
+    #[serde(default)]
+    pub include_sleep_listens: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,12 @@ pub struct AnalyticsSummaryResponse {
     pub phone_unlocks_day: i64,
     pub notifications_per_active_hour: Option<f64>,
     pub music_dev_listens_day: i64,
+    #[serde(default)]
+    pub music_total_listens_day: i64,
+    #[serde(default)]
+    pub music_likely_asleep_listens_day: i64,
+    #[serde(default)]
+    pub include_sleep_listens: bool,
     pub last_night_late_screen_secs: i64,
     pub tonight_late_screen_secs: i64,
     pub baselines: Vec<BaselineMetric>,
@@ -117,23 +125,34 @@ fn compute_baseline(
     }
 }
 
-/// Computes deterministic cross-signal focus, pickup, music-overlap, late-screen, and rolling baseline analytics.
-pub async fn compute_cross_signal_analytics(
+/// Computes deterministic cross-signal focus, pickup, music-overlap, late-screen, and rolling baseline analytics,
+/// filtering `likely_asleep` listens unless `include_sleep_listens` is true.
+pub async fn compute_cross_signal_analytics_opts(
     pool: &SqlitePool,
     target_day: Option<&str>,
     days: i64,
+    include_sleep_listens: bool,
 ) -> Result<AnalyticsSummaryResponse, sqlx::Error> {
     let clamped_days = days.clamp(3, 30);
     let sleep_summary = sleep::compute_inferred_sleep(pool, clamped_days + 2).await?;
-    compute_cross_signal_analytics_with_sleep(pool, target_day, clamped_days, &sleep_summary).await
+    compute_cross_signal_analytics_with_sleep_opts(
+        pool,
+        target_day,
+        clamped_days,
+        &sleep_summary,
+        include_sleep_listens,
+    )
+    .await
 }
 
-/// Shared version reusing an already-computed [`SleepSummaryResponse`] to avoid redundant SQL scans on page renders.
-pub async fn compute_cross_signal_analytics_with_sleep(
+/// Option-aware shared version reusing an already-computed [`SleepSummaryResponse`] and filtering
+/// `likely_asleep` tracks unless `include_sleep_listens` is true.
+pub async fn compute_cross_signal_analytics_with_sleep_opts(
     pool: &SqlitePool,
     target_day: Option<&str>,
     days: i64,
     sleep_summary: &SleepSummaryResponse,
+    include_sleep_listens: bool,
 ) -> Result<AnalyticsSummaryResponse, sqlx::Error> {
     let window_days = days.clamp(3, 30);
     let now_ms = devices::now_utc_ms();
@@ -357,13 +376,20 @@ pub async fn compute_cross_signal_analytics_with_sleep(
         );
     }
 
-    // 2. Music x Dev overlap
+    // 2. Music x Dev overlap (excluding likely_asleep listens by default)
+    let music_total_listens_day = target_listens.len() as i64;
+    let music_likely_asleep_listens_day = target_listens
+        .iter()
+        .filter(|&&ts| sleep::is_likely_asleep_timestamp(ts, &sleep_summary.nights))
+        .count() as i64;
+
     let music_dev_listens_day = target_listens
         .iter()
         .filter(|&&ts| {
-            target_dev_spans
-                .iter()
-                .any(|&(ds, de)| ts >= ds.saturating_sub(60_000) && ts <= de.saturating_add(60_000))
+            (include_sleep_listens || !sleep::is_likely_asleep_timestamp(ts, &sleep_summary.nights))
+                && target_dev_spans
+                    .iter()
+                    .any(|&(ds, de)| ts >= ds.saturating_sub(60_000) && ts <= de.saturating_add(60_000))
         })
         .count() as i64;
 
@@ -583,6 +609,9 @@ pub async fn compute_cross_signal_analytics_with_sleep(
         phone_unlocks_day,
         notifications_per_active_hour,
         music_dev_listens_day,
+        music_total_listens_day,
+        music_likely_asleep_listens_day,
+        include_sleep_listens,
         last_night_late_screen_secs,
         tonight_late_screen_secs,
         baselines,
@@ -779,7 +808,7 @@ mod tests {
         )
         .await;
 
-        let res = compute_cross_signal_analytics(&pool, None, 14)
+        let res = compute_cross_signal_analytics_opts(&pool, None, 14, false)
             .await
             .unwrap();
         assert_eq!(res.deep_focus_blocks, 1);

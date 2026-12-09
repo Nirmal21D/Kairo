@@ -180,6 +180,8 @@ pub struct ConnectorView {
 pub struct MusicSummary {
     pub total_listens: i64,
     pub listens_last_24h: i64,
+    pub likely_asleep_excluded: i64,
+    pub include_sleep_listens: bool,
     pub top_artists: Vec<ArtistCount>,
 }
 
@@ -259,6 +261,7 @@ pub struct DayInsights {
     pub sleep_window: Option<(i64, i64, bool, String)>,
     pub sleep_summary: crate::sleep::SleepSummaryResponse,
     pub music_listens_day: i64,
+    pub music_likely_asleep_day: i64,
     pub music_recent_tracks: Vec<(String, String)>,
     pub trends_7d: Vec<DayTrendPoint>,
     pub swimlane: Vec<SwimlaneBlock>,
@@ -432,38 +435,62 @@ pub async fn list_connectors(pool: &SqlitePool) -> Result<Vec<ConnectorView>, sq
         .collect())
 }
 
-/// Computes basic listening totals and top artists from `kind = 'listen'` events.
-pub async fn get_music_summary(pool: &SqlitePool) -> Result<MusicSummary, sqlx::Error> {
+/// Computes listening totals and top artists from `kind = 'listen'` events,
+/// reusing precomputed `nights` and filtering `likely_asleep` tracks when `include_sleep_listens == false`.
+pub async fn get_music_summary_opts(
+    pool: &SqlitePool,
+    nights: &[crate::sleep::InferredSleepNight],
+    include_sleep_listens: bool,
+) -> Result<MusicSummary, sqlx::Error> {
     let since_24h_ms = devices::now_utc_ms().saturating_sub(86_400 * 1000);
-
-    let (total_listens,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'listen';")
-            .fetch_one(pool)
-            .await?;
-
-    let (listens_last_24h,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM events WHERE kind = 'listen' AND start_utc_ms >= ?;",
-    )
-    .bind(since_24h_ms)
-    .fetch_one(pool)
-    .await?;
-
-    let top_artists = sqlx::query_as::<_, ArtistCount>(
-        "SELECT json_extract(metadata, '$.artist_name') AS artist_name,
-                COUNT(*) AS listen_count
-         FROM events
-         WHERE kind = 'listen'
-           AND json_extract(metadata, '$.artist_name') IS NOT NULL
-         GROUP BY artist_name
-         ORDER BY listen_count DESC, artist_name ASC
-         LIMIT 5;",
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT start_utc_ms, metadata FROM events WHERE kind = 'listen' ORDER BY start_utc_ms ASC;",
     )
     .fetch_all(pool)
     .await?;
 
+    let mut total_listens = 0i64;
+    let mut listens_last_24h = 0i64;
+    let mut likely_asleep_excluded = 0i64;
+    let mut artist_counts: HashMap<String, i64> = HashMap::new();
+
+    for (ts, meta_str) in rows {
+        let is_asleep = crate::sleep::is_likely_asleep_timestamp(ts, nights);
+        if is_asleep && !include_sleep_listens {
+            likely_asleep_excluded += 1;
+            continue;
+        }
+        total_listens += 1;
+        if ts >= since_24h_ms {
+            listens_last_24h += 1;
+        }
+        if let Some(artist) = serde_json::from_str::<Value>(&meta_str)
+            .ok()
+            .and_then(|v| v.get("artist_name").and_then(Value::as_str).map(str::to_owned))
+        {
+            *artist_counts.entry(artist).or_insert(0) += 1;
+        }
+    }
+
+    let mut top_artists: Vec<ArtistCount> = artist_counts
+        .into_iter()
+        .map(|(artist_name, listen_count)| ArtistCount {
+            artist_name,
+            listen_count,
+        })
+        .collect();
+    top_artists.sort_by(|a, b| {
+        b.listen_count
+            .cmp(&a.listen_count)
+            .then_with(|| a.artist_name.cmp(&b.artist_name))
+    });
+    top_artists.truncate(5);
+
     Ok(MusicSummary {
         total_listens,
         listens_last_24h,
+        likely_asleep_excluded,
+        include_sleep_listens,
         top_artists,
     })
 }
@@ -591,9 +618,11 @@ fn merge_swimlane_blocks(mut blocks: Vec<SwimlaneBlock>, max_gap_ms: i64) -> Vec
 
 /// Computes day-scoped dashboard metrics, 7-day Oura-style trend series, 24h cross-device swimlane blocks,
 /// and system health sparklines for a selected `YYYY-MM-DD` local day (defaulting to today).
-pub async fn get_day_insights(
+/// Option-aware day insights allowing dashboard callers to toggle `likely_asleep` listen inclusion.
+pub async fn get_day_insights_opts(
     pool: &SqlitePool,
     requested_day: Option<&str>,
+    include_sleep_listens: bool,
 ) -> Result<DayInsights, sqlx::Error> {
     let now_ms = devices::now_utc_ms();
 
@@ -656,9 +685,7 @@ pub async fn get_day_insights(
     let mut steps_day_f = 0.0f64;
     let mut steps_origin: Option<String> = None;
 
-    let mut music_listens_day = 0i64;
-    let mut music_recent_tracks: Vec<(String, String)> = Vec::new();
-    let mut listen_marks: Vec<(i64, String)> = Vec::new();
+    let mut raw_day_listens: Vec<(i64, String, String)> = Vec::new();
 
     let mut laptop_blocks: Vec<SwimlaneBlock> = Vec::new();
     let mut phone_blocks: Vec<SwimlaneBlock> = Vec::new();
@@ -763,7 +790,6 @@ pub async fn get_day_insights(
             }
             "listen" => {
                 if row.start_utc_ms >= day_start_utc_ms && row.start_utc_ms < day_end_utc_ms {
-                    music_listens_day += 1;
                     let track = meta
                         .as_ref()
                         .and_then(|v| v.get("track_name").and_then(Value::as_str))
@@ -774,18 +800,32 @@ pub async fn get_day_insights(
                         .and_then(|v| v.get("artist_name").and_then(Value::as_str))
                         .unwrap_or("Unknown")
                         .to_owned();
-                    listen_marks.push((row.start_utc_ms, format!("{track} — {artist}")));
-                    music_recent_tracks.push((track, artist));
+                    raw_day_listens.push((row.start_utc_ms, track, artist));
                 }
             }
             _ => {}
         }
     }
-    music_recent_tracks.reverse();
-    music_recent_tracks.truncate(5);
 
     // Pull inferred sleep windows across the 10-day window so both today's night and 7-day trend populate cleanly.
     let sleep_res = crate::sleep::compute_inferred_sleep(pool, 10).await?;
+    let mut music_listens_day = 0i64;
+    let mut music_likely_asleep_day = 0i64;
+    let mut music_recent_tracks: Vec<(String, String)> = Vec::new();
+    let mut listen_marks: Vec<(i64, String)> = Vec::new();
+    for (ts, track, artist) in raw_day_listens {
+        let is_asleep = crate::sleep::is_likely_asleep_timestamp(ts, &sleep_res.nights);
+        if is_asleep {
+            music_likely_asleep_day += 1;
+        }
+        if !is_asleep || include_sleep_listens {
+            music_listens_day += 1;
+            listen_marks.push((ts, format!("{track} — {artist}")));
+            music_recent_tracks.push((track, artist));
+        }
+    }
+    music_recent_tracks.reverse();
+    music_recent_tracks.truncate(5);
     let mut sleep_secs_by_day: HashMap<String, i64> = HashMap::new();
     let mut sleep_window: Option<(i64, i64, bool, String)> = None;
     let mut rest_blocks: Vec<SwimlaneBlock> = Vec::new();
@@ -1000,6 +1040,7 @@ pub async fn get_day_insights(
         sleep_window,
         sleep_summary: sleep_res,
         music_listens_day,
+        music_likely_asleep_day,
         music_recent_tracks,
         trends_7d,
         swimlane,
@@ -1518,7 +1559,7 @@ mod tests {
         .await
         .unwrap();
 
-        let insights = get_day_insights(&pool, None).await.unwrap();
+        let insights = get_day_insights_opts(&pool, None, false).await.unwrap();
         assert_eq!(insights.trends_7d.len(), 7);
         assert!(insights.laptop_focus_secs >= 1799);
         assert!(insights.phone_screen_secs >= 599);
