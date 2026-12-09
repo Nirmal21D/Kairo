@@ -12,6 +12,10 @@ The hub runs SQLite in **WAL mode** (`journal_mode = WAL`). While `telemetry-ser
 
 Instead, always create a consistent point-in-time snapshot first using `telemetry-server backup --out <snapshot-path>` (which executes SQLite `VACUUM INTO` inside the server), then back up that snapshot with `restic`.
 
+On Windows, `backup-windows.ps1` streams the single snapshot into Restic as `telemetry-snapshot.db`. This avoids restoring the source drive `C:\Users` ACL tree. After a successful encrypted backup, it removes the plaintext staging snapshot and resets ACLs only inside its fixed `backups\restore-verify` cleanup directory.
+
+The current G15 repository is on the same C: drive as the database. It is encrypted and restore-tested, but it does not protect against loss of that drive; use an external or encrypted cloud-synced repository for off-device recovery.
+
 ---
 
 ## 1. Local Test on Windows (G15)

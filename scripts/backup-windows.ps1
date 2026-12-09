@@ -71,6 +71,24 @@ function Write-BackupMarker {
     Move-Item -Path $tmpFile -Destination $markerFile -Force
 }
 
+function Remove-RestoreVerifyDirectory {
+    param([string]$Directory, [string]$StagingDirectory)
+
+    $expected = [System.IO.Path]::GetFullPath((Join-Path $StagingDirectory "restore-verify"))
+    $candidate = [System.IO.Path]::GetFullPath($Directory)
+    if ($candidate -ne $expected) {
+        throw "Refusing to remove unexpected restore verification path: $candidate"
+    }
+    if (Test-Path -LiteralPath $candidate) {
+        # Restic may restore source ACLs that exclude the current user. Reset only this
+        # script-owned verification tree before deleting it.
+        & icacls.exe $candidate /reset /T /C /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not reset ACLs on restore verification directory: $candidate"
+        }
+        Remove-Item -LiteralPath $candidate -Recurse -Force
+    }
+}
 function Load-EnvConfig {
     param([string]$Path)
     if (-not (Test-Path $Path)) {
@@ -162,7 +180,7 @@ try {
         Invoke-Restic -Exe $resticExe -ResticArgs @("check", "--read-data-subset=10%")
 
         $restoreDir = Join-Path $stagingDir "restore-verify"
-        if (Test-Path $restoreDir) { Remove-Item $restoreDir -Recurse -Force }
+        Remove-RestoreVerifyDirectory -Directory $restoreDir -StagingDirectory $stagingDir
         New-Item -ItemType Directory -Force -Path $restoreDir | Out-Null
 
         try {
@@ -183,7 +201,7 @@ try {
             Write-BackupMarker -Mode "verify" -Verified $true
         }
         finally {
-            Remove-Item $restoreDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-RestoreVerifyDirectory -Directory $restoreDir -StagingDirectory $stagingDir
         }
     }
     else {
@@ -197,7 +215,12 @@ try {
         }
 
         Write-BackupLog "Backing up snapshot to restic repository '$repo'..."
-        Invoke-Restic -Exe $resticExe -ResticArgs @("backup", $snapshotPath, "--tag", "telemetry-hub")
+        # Store this single-file snapshot with a flat path so restore verification never has to
+        # recreate and reset ACL/timestamps on protected C:\Users parent directories.
+        Invoke-Restic -Exe $resticExe -ResticArgs @(
+            "backup", "--stdin-from-command", "--stdin-filename", "telemetry-snapshot.db",
+            "--tag", "telemetry-hub", "--", "cmd.exe", "/c", "type", $snapshotPath
+        )
 
         $keepDaily   = if ($cfg["BACKUP_KEEP_DAILY"])   { $cfg["BACKUP_KEEP_DAILY"] }   else { "14" }
         $keepWeekly  = if ($cfg["BACKUP_KEEP_WEEKLY"])  { $cfg["BACKUP_KEEP_WEEKLY"] }  else { "8" }
@@ -212,6 +235,12 @@ try {
         )
         Write-BackupLog "Daily backup completed successfully."
         Write-BackupMarker -Mode "daily" -Verified $false
+        try {
+            Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction Stop
+            Write-BackupLog "Removed the plaintext staging snapshot after the encrypted backup completed."
+        } catch {
+            Write-BackupLog -Message "Could not remove plaintext staging snapshot: $($_.Exception.Message)" -Level "WARN"
+        }
     }
 }
 catch {
