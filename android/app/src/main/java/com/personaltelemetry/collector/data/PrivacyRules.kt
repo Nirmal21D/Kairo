@@ -158,6 +158,19 @@ object PrivacyDefaults {
             .trim()
         return cleaned.ifEmpty { "unknown.package" }
     }
+
+    fun mapAndroidCategory(category: Int): String = when (category) {
+        ApplicationInfo.CATEGORY_GAME -> "game"
+        ApplicationInfo.CATEGORY_AUDIO -> "audio"
+        ApplicationInfo.CATEGORY_VIDEO -> "video"
+        ApplicationInfo.CATEGORY_IMAGE -> "image"
+        ApplicationInfo.CATEGORY_SOCIAL -> "social"
+        ApplicationInfo.CATEGORY_NEWS -> "news"
+        ApplicationInfo.CATEGORY_MAPS -> "maps"
+        ApplicationInfo.CATEGORY_PRODUCTIVITY -> "productivity"
+        ApplicationInfo.CATEGORY_ACCESSIBILITY -> "accessibility"
+        else -> "app"
+    }
 }
 
 data class ScannedAppInfo(
@@ -207,18 +220,31 @@ object InstalledAppsScanner {
     fun resolveAppLabel(context: Context, packageName: String): String {
         val pm = context.packageManager
         return try {
-            val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getApplicationInfo(
-                    packageName,
-                    PackageManager.ApplicationInfoFlags.of(0L),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getApplicationInfo(packageName, 0)
-            }
+            val ai = getAppInfo(pm, packageName)
             PrivacyDefaults.sanitizeLabel(pm.getApplicationLabel(ai).toString(), packageName)
         } catch (_: Exception) {
             PrivacyDefaults.sanitizePackage(packageName)
         }
     }
+
+    fun resolveAppCategory(context: Context, packageName: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return "app"
+        return try {
+            val ai = getAppInfo(context.packageManager, packageName)
+            PrivacyDefaults.mapAndroidCategory(ai.category)
+        } catch (_: Exception) {
+            "app"
+        }
+    }
+
+    private fun getAppInfo(pm: PackageManager, packageName: String): ApplicationInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getApplicationInfo(
+                packageName,
+                PackageManager.ApplicationInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getApplicationInfo(packageName, 0)
+        }
 }

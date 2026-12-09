@@ -8,6 +8,10 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.feature.ExperimentalFeatureAvailabilityApi
 import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
+import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
@@ -33,12 +37,18 @@ data class HealthConnectStatus(
     val readStepsGranted: Boolean,
     val backgroundReadSupported: Boolean,
     val backgroundReadGranted: Boolean,
+    val grantedPermissions: Set<String> = emptySet(),
 ) {
+    val extendedGrantedCount: Int
+        get() = StepsCollector.EXTENDED_HEALTH_PERMISSIONS.count { it in grantedPermissions }
+
     val checklistSummary: String
         get() = when {
             updateRequired -> "Health Connect update/install needed"
             !available -> "Health Connect unavailable on device"
-            readStepsGranted && (!backgroundReadSupported || backgroundReadGranted) -> "OK (Steps + Background)"
+            readStepsGranted && (!backgroundReadSupported || backgroundReadGranted) ->
+                if (extendedGrantedCount > 0) "OK (Steps + $extendedGrantedCount/4 Health + Background)"
+                else "OK (Steps + Background)"
             readStepsGranted -> "Partial (Foreground Steps OK; grant Background Read)"
             else -> "Permission needed"
         }
@@ -155,9 +165,110 @@ object StepBucketReducer {
     }
 }
 
+data class DayHealthSummary(
+    val dayStartUtcMs: Long,
+    val dayObservedEndUtcMs: Long,
+    val distanceMeters: Double? = null,
+    val activeKcal: Double? = null,
+    val exerciseMins: Int? = null,
+    val exerciseType: String? = null,
+    val sleepMins: Int? = null,
+    val originPackages: Set<String> = emptySet(),
+) {
+    fun fingerprint(): String = listOf(
+        distanceMeters?.let { kotlin.math.round(it).toLong().toString() } ?: "",
+        activeKcal?.let { kotlin.math.round(it).toLong().toString() } ?: "",
+        exerciseMins?.toString() ?: "",
+        exerciseType.orEmpty(),
+        sleepMins?.toString() ?: "",
+    ).joinToString("|")
+}
+
+data class HealthSummaryDraftResult(
+    val drafts: List<EventDraft>,
+    val updatedFingerprints: Map<Long, String>,
+)
+
+object HealthSummaryReducer {
+    fun mapExerciseType(exerciseType: Int): String = when (exerciseType) {
+        ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "walking"
+        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING,
+        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL -> "running"
+        ExerciseSessionRecord.EXERCISE_TYPE_BIKING,
+        ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY -> "cycling"
+        ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING,
+        ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING,
+        ExerciseSessionRecord.EXERCISE_TYPE_CALISTHENICS -> "strength"
+        ExerciseSessionRecord.EXERCISE_TYPE_YOGA -> "yoga"
+        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_POOL,
+        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_OPEN_WATER -> "swimming"
+        ExerciseSessionRecord.EXERCISE_TYPE_BADMINTON -> "badminton"
+        ExerciseSessionRecord.EXERCISE_TYPE_CRICKET -> "cricket"
+        else -> "workout"
+    }
+
+    fun toDailySummaryDrafts(
+        days: List<DayHealthSummary>,
+        existingFingerprints: Map<Long, String>,
+        tzOffsetProvider: (Long) -> Int,
+    ): HealthSummaryDraftResult {
+        val drafts = mutableListOf<EventDraft>()
+        val updated = existingFingerprints.toMutableMap()
+
+        for (day in days) {
+            if (day.dayObservedEndUtcMs <= day.dayStartUtcMs) continue
+            val hasAnyMetric = (day.distanceMeters ?: 0.0) > 0.0 ||
+                (day.activeKcal ?: 0.0) > 0.0 ||
+                (day.exerciseMins ?: 0) > 0 ||
+                (day.sleepMins ?: 0) > 0
+            if (!hasAnyMetric) continue
+
+            val fp = day.fingerprint()
+            if (existingFingerprints[day.dayStartUtcMs] == fp) continue
+
+            val origin = StepBucketReducer.chooseOriginPackage(day.originPackages)
+            val meta = buildJsonObject {
+                put("origin_package", origin)
+                day.distanceMeters?.takeIf { it > 0.0 }?.let {
+                    put("distance_m", kotlin.math.round(it * 10.0) / 10.0)
+                }
+                day.activeKcal?.takeIf { it > 0.0 }?.let {
+                    put("active_kcal", kotlin.math.round(it * 10.0) / 10.0)
+                }
+                day.exerciseMins?.takeIf { it > 0 }?.let { put("exercise_mins", it) }
+                day.exerciseType?.takeIf { it.isNotBlank() }?.let { put("exercise_type", it) }
+                day.sleepMins?.takeIf { it > 0 }?.let { put("hc_sleep_mins", it) }
+            }.toString()
+
+            drafts += EventDraft(
+                source = "phone",
+                kind = "health_summary",
+                startUtcMs = day.dayStartUtcMs,
+                endUtcMs = day.dayObservedEndUtcMs,
+                tzOffsetSecs = tzOffsetProvider(day.dayStartUtcMs),
+                value = day.activeKcal ?: day.distanceMeters ?: day.exerciseMins?.toDouble() ?: day.sleepMins?.toDouble(),
+                metadataJson = meta,
+            )
+            updated[day.dayStartUtcMs] = fp
+        }
+
+        return HealthSummaryDraftResult(drafts = drafts, updatedFingerprints = updated)
+    }
+}
+
 object StepsCollector {
     private const val TAG = "PersonalTelemetry"
     val READ_STEPS_PERMISSION: String = HealthPermission.getReadPermission(StepsRecord::class)
+    val READ_DISTANCE_PERMISSION: String = HealthPermission.getReadPermission(DistanceRecord::class)
+    val READ_CALORIES_PERMISSION: String = HealthPermission.getReadPermission(ActiveCaloriesBurnedRecord::class)
+    val READ_EXERCISE_PERMISSION: String = HealthPermission.getReadPermission(ExerciseSessionRecord::class)
+    val READ_SLEEP_PERMISSION: String = HealthPermission.getReadPermission(SleepSessionRecord::class)
+    val EXTENDED_HEALTH_PERMISSIONS: Set<String> = setOf(
+        READ_DISTANCE_PERMISSION,
+        READ_CALORIES_PERMISSION,
+        READ_EXERCISE_PERMISSION,
+        READ_SLEEP_PERMISSION,
+    )
     val READ_BG_PERMISSION: String = HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
 
     private val stepsMutex = Mutex()
@@ -198,15 +309,17 @@ object StepsCollector {
             readStepsGranted = READ_STEPS_PERMISSION in granted,
             backgroundReadSupported = bgSupported,
             backgroundReadGranted = READ_BG_PERMISSION in granted,
+            grantedPermissions = granted,
         )
     }
 
-    fun permissionsToRequest(status: HealthConnectStatus): Set<String> =
+    fun permissionsToRequest(status: HealthConnectStatus): Set<String> = buildSet {
+        add(READ_STEPS_PERMISSION)
+        addAll(EXTENDED_HEALTH_PERMISSIONS)
         if (status.backgroundReadSupported) {
-            setOf(READ_STEPS_PERMISSION, READ_BG_PERMISSION)
-        } else {
-            setOf(READ_STEPS_PERMISSION)
+            add(READ_BG_PERMISSION)
         }
+    }
 
     fun openHealthConnectUpdateOrSettings(context: Context) {
         val settingsIntent = Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS).apply {
@@ -334,11 +447,21 @@ object StepsCollector {
             }
             dao.pruneStepBucketStatesBefore(nowMs - StepBucketReducer.STATE_RETENTION_MS)
 
+            val healthSummaryCount = collectExtendedHealthSummaries(
+                client = client,
+                days = days,
+                granted = status.grantedPermissions,
+                dao = dao,
+                settings = settings,
+                zone = zone,
+                nowMs = nowMs,
+            )
+
             val windowAggSum = samples.sumOf { it.stepsCount }
             val todayTotal = samples.lastOrNull()?.stepsCount ?: 0L
             Log.i(
                 TAG,
-                "HealthConnect daily steps days=${days.first()}..${days.last()} aggSum=$windowAggSum drafts=${snapRes.drafts.size} today=$todayTotal",
+                "HealthConnect daily steps days=${days.first()}..${days.last()} aggSum=$windowAggSum drafts=${snapRes.drafts.size} healthSummaries=$healthSummaryCount today=$todayTotal",
             )
 
             settings.lastStepsCursorMs = nowMs
@@ -372,5 +495,155 @@ object StepsCollector {
             settings.lastStepsStatus = msg
             StepsCollectOutcome.Failed(msg)
         }
+    }
+
+    private suspend fun collectExtendedHealthSummaries(
+        client: HealthConnectClient,
+        days: List<LocalDate>,
+        granted: Set<String>,
+        dao: QueueDao,
+        settings: SettingsStore,
+        zone: ZoneId,
+        nowMs: Long,
+    ): Int {
+        val hasDist = READ_DISTANCE_PERMISSION in granted
+        val hasCal = READ_CALORIES_PERMISSION in granted
+        val hasEx = READ_EXERCISE_PERMISSION in granted
+        val hasSleep = READ_SLEEP_PERMISSION in granted
+        if (!hasDist && !hasCal && !hasEx && !hasSleep) return 0
+
+        val summaries = mutableListOf<DayHealthSummary>()
+        for (day in days) {
+            val dayStartZoned = day.atStartOfDay(zone)
+            val dayEndZoned = day.plusDays(1L).atStartOfDay(zone)
+            val dayStartMs = dayStartZoned.toInstant().toEpochMilli()
+            val dayEndExclusiveMs = dayEndZoned.toInstant().toEpochMilli()
+            val observedEndMs = minOf(nowMs, dayEndExclusiveMs)
+            if (observedEndMs <= dayStartMs) continue
+
+            val origins = LinkedHashSet<String>()
+            var distMeters: Double? = null
+            var activeKcal: Double? = null
+            var exerciseMins: Int? = null
+            var exerciseType: String? = null
+            var sleepMins: Int? = null
+
+            if (hasDist) {
+                try {
+                    val agg = client.aggregate(
+                        AggregateRequest(
+                            metrics = setOf(DistanceRecord.DISTANCE_TOTAL),
+                            timeRangeFilter = TimeRangeFilter.between(
+                                dayStartZoned.toLocalDateTime(),
+                                dayEndZoned.toLocalDateTime(),
+                            ),
+                        ),
+                    )
+                    distMeters = agg[DistanceRecord.DISTANCE_TOTAL]?.inMeters
+                    agg.dataOrigins.forEach { origins += it.packageName }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (hasCal) {
+                try {
+                    val agg = client.aggregate(
+                        AggregateRequest(
+                            metrics = setOf(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL),
+                            timeRangeFilter = TimeRangeFilter.between(
+                                dayStartZoned.toLocalDateTime(),
+                                dayEndZoned.toLocalDateTime(),
+                            ),
+                        ),
+                    )
+                    activeKcal = agg[ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL]?.inKilocalories
+                    agg.dataOrigins.forEach { origins += it.packageName }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (hasEx) {
+                try {
+                    val recs = client.readRecords(
+                        ReadRecordsRequest(
+                            recordType = ExerciseSessionRecord::class,
+                            timeRangeFilter = TimeRangeFilter.between(
+                                dayStartZoned.toInstant(),
+                                dayEndZoned.toInstant(),
+                            ),
+                            pageSize = 50,
+                        ),
+                    ).records
+                    if (recs.isNotEmpty()) {
+                        var totalMs = 0L
+                        val byType = HashMap<String, Long>()
+                        for (r in recs) {
+                            val durMs = (r.endTime.toEpochMilli() - r.startTime.toEpochMilli()).coerceAtLeast(0L)
+                            totalMs += durMs
+                            val label = HealthSummaryReducer.mapExerciseType(r.exerciseType)
+                            byType[label] = (byType[label] ?: 0L) + durMs
+                            origins += r.metadata.dataOrigin.packageName
+                        }
+                        exerciseMins = (totalMs / 60_000L).toInt()
+                        exerciseType = byType.maxByOrNull { it.value }?.key
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (hasSleep) {
+                try {
+                    val recs = client.readRecords(
+                        ReadRecordsRequest(
+                            recordType = SleepSessionRecord::class,
+                            timeRangeFilter = TimeRangeFilter.between(
+                                dayStartZoned.toInstant(),
+                                dayEndZoned.toInstant(),
+                            ),
+                            pageSize = 20,
+                        ),
+                    ).records
+                    if (recs.isNotEmpty()) {
+                        var totalMs = 0L
+                        for (r in recs) {
+                            val clampedStart = maxOf(r.startTime.toEpochMilli(), dayStartMs)
+                            val clampedEnd = minOf(r.endTime.toEpochMilli(), dayEndExclusiveMs)
+                            if (clampedEnd > clampedStart) {
+                                totalMs += (clampedEnd - clampedStart)
+                            }
+                            origins += r.metadata.dataOrigin.packageName
+                        }
+                        sleepMins = (totalMs / 60_000L).toInt()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            summaries += DayHealthSummary(
+                dayStartUtcMs = dayStartMs,
+                dayObservedEndUtcMs = observedEndMs,
+                distanceMeters = distMeters,
+                activeKcal = activeKcal,
+                exerciseMins = exerciseMins,
+                exerciseType = exerciseType,
+                sleepMins = sleepMins,
+                originPackages = origins,
+            )
+        }
+
+        val existing = settings.getHealthSummaryFingerprints()
+        val res = HealthSummaryReducer.toDailySummaryDrafts(
+            days = summaries,
+            existingFingerprints = existing,
+            tzOffsetProvider = { utcMs -> TimeZone.getDefault().getOffset(utcMs) / 1000 },
+        )
+        if (res.drafts.isNotEmpty()) {
+            dao.enqueueEvents(res.drafts, nowMs = nowMs)
+            settings.saveHealthSummaryFingerprints(
+                entries = res.updatedFingerprints,
+                pruneBeforeMs = nowMs - StepBucketReducer.STATE_RETENTION_MS,
+            )
+        }
+        return res.drafts.size
     }
 }

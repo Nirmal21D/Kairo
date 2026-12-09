@@ -84,6 +84,7 @@ object UsageEventReducer {
         initialState: ReducerCarryState,
         privacyRuleLookup: (packageName: String, appLabel: String) -> PrivacyMode,
         labelResolver: (packageName: String) -> String,
+        categoryResolver: (packageName: String) -> String = { "app" },
         tzOffsetProvider: (utcMs: Long) -> Int,
         sessionIdFactory: (utcMs: Long) -> String,
         trigger: String,
@@ -133,17 +134,21 @@ object UsageEventReducer {
                 if (mode != PrivacyMode.OMIT) {
                     val emittedPkg: String
                     val emittedApp: String
+                    val emittedCategory: String
                     if (mode == PrivacyMode.PRIVATE) {
                         emittedPkg = "(private)"
                         emittedApp = "(private)"
+                        emittedCategory = "private"
                     } else {
                         emittedPkg = PrivacyDefaults.sanitizePackage(pkg)
                         emittedApp = PrivacyDefaults.sanitizeLabel(label, emittedPkg)
+                        emittedCategory = categoryResolver(pkg)
                     }
 
                     val meta = buildJsonObject {
                         put("package", emittedPkg)
                         put("app", emittedApp)
+                        put("category", emittedCategory)
                         put("session_id", sid)
                         put("closed_reason", reason)
                         put("duration_ms", durationMs)

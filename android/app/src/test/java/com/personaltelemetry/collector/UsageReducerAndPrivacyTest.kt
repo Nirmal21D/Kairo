@@ -102,7 +102,7 @@ class UsageReducerAndPrivacyTest {
         assertEquals("com.reddit.frontpage", redditMeta["package"]!!.jsonPrimitive.content)
         assertEquals("app_switch", redditMeta["closed_reason"]!!.jsonPrimitive.content)
         assertEquals(15_000L, sessions1[0].endUtcMs - sessions1[0].startUtcMs)
-        assertNull(redditMeta["category"]) // Feed categorization belongs exclusively on server.
+        assertEquals("app", redditMeta["category"]!!.jsonPrimitive.content)
 
         val whatsappMeta = Json.parseToJsonElement(sessions1[1].metadataJson).jsonObject
         assertEquals("(private)", whatsappMeta["package"]!!.jsonPrimitive.content)
@@ -578,5 +578,98 @@ class UsageReducerAndPrivacyTest {
         assertEquals("activity_pause", barePauseReason)
         val switchReason = Json.parseToJsonElement(sessions[2].metadataJson).jsonObject["closed_reason"]!!.jsonPrimitive.content
         assertEquals("app_switch", switchReason)
+    }
+
+    @Test
+    fun appCategoryMappingAndPrivateMaskingInScreenSessions() {
+        assertEquals("game", PrivacyDefaults.mapAndroidCategory(android.content.pm.ApplicationInfo.CATEGORY_GAME))
+        assertEquals("social", PrivacyDefaults.mapAndroidCategory(android.content.pm.ApplicationInfo.CATEGORY_SOCIAL))
+        assertEquals("video", PrivacyDefaults.mapAndroidCategory(android.content.pm.ApplicationInfo.CATEGORY_VIDEO))
+        assertEquals("productivity", PrivacyDefaults.mapAndroidCategory(android.content.pm.ApplicationInfo.CATEGORY_PRODUCTIVITY))
+        assertEquals("app", PrivacyDefaults.mapAndroidCategory(android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED))
+
+        val out = UsageEventReducer.reduce(
+            windowStartMs = 0L,
+            windowEndMs = 120_000L,
+            rawEvents = listOf(
+                RawUsageEvent(10_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.youtube.android"),
+                RawUsageEvent(40_000L, UsageEventTypes.ACTIVITY_RESUMED, "com.whatsapp"),
+                RawUsageEvent(80_000L, UsageEventTypes.SCREEN_NON_INTERACTIVE, "android"),
+            ),
+            initialState = ReducerCarryState(),
+            privacyRuleLookup = { pkg, _ -> PrivacyDefaults.classify(pkg).mode },
+            labelResolver = { pkg -> if (pkg.contains("youtube")) "YouTube" else "WhatsApp" },
+            categoryResolver = { pkg -> if (pkg.contains("youtube")) "video" else "social" },
+            tzOffsetProvider = { 19800 },
+            sessionIdFactory = { ts -> "sid_$ts" },
+            trigger = "periodic_work",
+        )
+        val sessions = out.drafts.filter { it.kind == "screen_session" }
+        assertEquals(2, sessions.size)
+        val ytMeta = Json.parseToJsonElement(sessions[0].metadataJson).jsonObject
+        assertEquals("video", ytMeta["category"]!!.jsonPrimitive.content)
+        val waMeta = Json.parseToJsonElement(sessions[1].metadataJson).jsonObject
+        assertEquals("(private)", waMeta["package"]!!.jsonPrimitive.content)
+        assertEquals("private", waMeta["category"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun batterySampleDraftSerializesContextFlags() {
+        val reading = com.personaltelemetry.collector.health.BatteryReading(
+            batteryPct = 78,
+            isCharging = true,
+            chargeSource = "ac",
+            dndActive = true,
+            ringerMode = "vibrate",
+            brightnessPct = 42,
+            btAudioConnected = true,
+            netTransport = "wifi",
+        )
+        val draft = com.personaltelemetry.collector.health.BatterySamplePolicy.toDraft(
+            reading = reading,
+            nowMs = 1_796_581_800_000L,
+            tzOffsetSecs = 19800,
+        )
+        assertEquals("battery_sample", draft.kind)
+        val meta = Json.parseToJsonElement(draft.metadataJson).jsonObject
+        assertEquals("true", meta["dnd_active"]!!.jsonPrimitive.content)
+        assertEquals("vibrate", meta["ringer_mode"]!!.jsonPrimitive.content)
+        assertEquals("42", meta["brightness_pct"]!!.jsonPrimitive.content)
+        assertEquals("true", meta["bt_audio_connected"]!!.jsonPrimitive.content)
+        assertEquals("wifi", meta["net_transport"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun healthSummaryReducerEmitsChangedDaysAndSkipsUnchanged() {
+        val day1 = com.personaltelemetry.collector.health.DayHealthSummary(
+            dayStartUtcMs = 1_796_500_000_000L,
+            dayObservedEndUtcMs = 1_796_586_400_000L,
+            distanceMeters = 3420.5,
+            activeKcal = 245.0,
+            exerciseMins = 32,
+            exerciseType = "walking",
+            sleepMins = 410,
+            originPackages = setOf("com.sec.android.app.shealth"),
+        )
+        val first = com.personaltelemetry.collector.health.HealthSummaryReducer.toDailySummaryDrafts(
+            days = listOf(day1),
+            existingFingerprints = emptyMap(),
+            tzOffsetProvider = { 19800 },
+        )
+        assertEquals(1, first.drafts.size)
+        assertEquals("health_summary", first.drafts[0].kind)
+        val meta = Json.parseToJsonElement(first.drafts[0].metadataJson).jsonObject
+        assertEquals("3420.5", meta["distance_m"]!!.jsonPrimitive.content)
+        assertEquals("245.0", meta["active_kcal"]!!.jsonPrimitive.content)
+        assertEquals("32", meta["exercise_mins"]!!.jsonPrimitive.content)
+        assertEquals("walking", meta["exercise_type"]!!.jsonPrimitive.content)
+        assertEquals("410", meta["hc_sleep_mins"]!!.jsonPrimitive.content)
+
+        val second = com.personaltelemetry.collector.health.HealthSummaryReducer.toDailySummaryDrafts(
+            days = listOf(day1),
+            existingFingerprints = first.updatedFingerprints,
+            tzOffsetProvider = { 19800 },
+        )
+        assertEquals(0, second.drafts.size)
     }
 }

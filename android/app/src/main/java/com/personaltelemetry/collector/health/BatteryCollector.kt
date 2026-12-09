@@ -1,9 +1,16 @@
 package com.personaltelemetry.collector.health
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Build
+import android.provider.Settings
 import com.personaltelemetry.collector.data.EventDraft
 import com.personaltelemetry.collector.data.QueueDao
 import com.personaltelemetry.collector.data.SettingsStore
@@ -11,11 +18,17 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.TimeZone
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class BatteryReading(
     val batteryPct: Int,
     val isCharging: Boolean,
     val chargeSource: String,
+    val dndActive: Boolean? = null,
+    val ringerMode: String? = null,
+    val brightnessPct: Int? = null,
+    val btAudioConnected: Boolean? = null,
+    val netTransport: String? = null,
 )
 
 object BatterySamplePolicy {
@@ -45,6 +58,11 @@ object BatterySamplePolicy {
             put("battery_pct", reading.batteryPct)
             put("is_charging", reading.isCharging)
             put("charge_source", reading.chargeSource)
+            reading.dndActive?.let { put("dnd_active", it) }
+            reading.ringerMode?.let { put("ringer_mode", it) }
+            reading.brightnessPct?.let { put("brightness_pct", it) }
+            reading.btAudioConnected?.let { put("bt_audio_connected", it) }
+            reading.netTransport?.let { put("net_transport", it) }
         }.toString()
         return EventDraft(
             source = "phone",
@@ -81,7 +99,67 @@ object BatteryCollector {
             batteryPct = pct,
             isCharging = isCharging,
             chargeSource = source,
+            dndActive = readDndActive(context),
+            ringerMode = readRingerMode(context),
+            brightnessPct = readBrightnessPct(context),
+            btAudioConnected = readBtAudioConnected(context),
+            netTransport = readNetTransport(context),
         )
+    }
+
+    private fun readDndActive(context: Context): Boolean? = try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.let { it.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readRingerMode(context: Context): String? = try {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        when (am?.ringerMode) {
+            AudioManager.RINGER_MODE_NORMAL -> "normal"
+            AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+            AudioManager.RINGER_MODE_SILENT -> "silent"
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readBrightnessPct(context: Context): Int? = try {
+        val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        ((raw.coerceIn(0, 255) * 100.0) / 255.0).roundToInt().coerceIn(0, 100)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readBtAudioConnected(context: Context): Boolean? = try {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any { dev ->
+            when (dev.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_HEARING_AID -> true
+                else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readNetTransport(context: Context): String? = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        when {
+            caps == null -> "offline"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "offline"
+        }
+    } catch (_: Exception) {
+        null
     }
 
     suspend fun collectIfChanged(

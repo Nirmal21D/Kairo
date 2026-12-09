@@ -125,6 +125,7 @@ object UsageCollector {
         val (isInteractiveNow, isLockedNow) = readHardwareScreenFlags(context)
 
         val labelCache = HashMap<String, String>()
+        val categoryCache = HashMap<String, String>()
         val reduced = UsageEventReducer.reduce(
             windowStartMs = windowStartMs,
             windowEndMs = windowEndMs,
@@ -138,6 +139,11 @@ object UsageCollector {
                 labelCache.getOrPut(pkg) {
                     ruleMap[pkg]?.appLabel
                         ?: InstalledAppsScanner.resolveAppLabel(context, pkg)
+                }
+            },
+            categoryResolver = { pkg ->
+                categoryCache.getOrPut(pkg) {
+                    InstalledAppsScanner.resolveAppCategory(context, pkg)
                 }
             },
             tzOffsetProvider = { utcMs -> TimeZone.getDefault().getOffset(utcMs) / 1000 },

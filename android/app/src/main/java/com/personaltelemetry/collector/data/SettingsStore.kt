@@ -372,6 +372,21 @@ class SettingsStore(
 
     fun isStaleSync(nowMs: Long = System.currentTimeMillis()): Boolean = staleSyncAgeHours(nowMs) != null
 
+    fun getHealthSummaryFingerprints(): Map<Long, String> = synchronized(healthSummaryLock) {
+        decodeHealthFingerprints(prefs.getString(KEY_HEALTH_SUMMARY_FINGERPRINTS, null))
+    }
+
+    fun saveHealthSummaryFingerprints(entries: Map<Long, String>, pruneBeforeMs: Long) {
+        synchronized(healthSummaryLock) {
+            val pruned = entries
+                .filterKeys { it >= pruneBeforeMs }
+                .toSortedMap()
+            prefs.edit()
+                .putString(KEY_HEALTH_SUMMARY_FINGERPRINTS, encodeHealthFingerprints(pruned))
+                .apply()
+        }
+    }
+
     fun markConfiguredIfReady(nowMs: Long = System.currentTimeMillis()) {
         if (isConfigured() && firstConfiguredUtcMs <= 0L) {
             firstConfiguredUtcMs = nowMs
@@ -431,8 +446,25 @@ class SettingsStore(
         private const val KEY_LAST_BATTERY_CHARGING = "last_battery_charging"
         private const val KEY_LAST_BATTERY_MS = "last_battery_utc_ms"
         private const val KEY_SCREEN_TRANSITIONS = "buffered_screen_transitions"
+        private const val KEY_HEALTH_SUMMARY_FINGERPRINTS = "health_summary_fingerprints"
         private const val MAX_SCREEN_TRANSITIONS = 64
         private val screenBufferLock = Any()
+        private val healthSummaryLock = Any()
+
+        private fun decodeHealthFingerprints(raw: String?): Map<Long, String> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            val out = linkedMapOf<Long, String>()
+            for (part in raw.split(';')) {
+                val pieces = part.split('=', limit = 2)
+                if (pieces.size != 2) continue
+                val dayMs = pieces[0].toLongOrNull() ?: continue
+                if (pieces[1].isNotBlank()) out[dayMs] = pieces[1]
+            }
+            return out
+        }
+
+        private fun encodeHealthFingerprints(entries: Map<Long, String>): String =
+            entries.entries.joinToString(";") { (k, v) -> "$k=$v" }
 
         private fun decodeScreenTransitions(raw: String?): List<Pair<Long, Int>> {
             if (raw.isNullOrBlank()) return emptyList()
