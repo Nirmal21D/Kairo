@@ -46,27 +46,25 @@ const BASE_CSS: &str = r#"
   --text-muted: #71717a;
   --accent: #2563eb;
   --accent-bg: rgba(37, 99, 235, 0.10);
-  --teal: #2563eb;
-  --teal-bg: rgba(37, 99, 235, 0.10);
-  --indigo: #111111;
-  --indigo-bg: rgba(17, 17, 17, 0.08);
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --neutral-bg: rgba(17, 17, 17, 0.08);
   --sky: #2563eb;
   --sky-bg: rgba(37, 99, 235, 0.09);
-  --lavender: #3f3f46;
-  --lavender-bg: rgba(63, 63, 70, 0.10);
+  --slate: #3f3f46;
+  --slate-bg: rgba(63, 63, 70, 0.10);
   --amber: #d97706;
   --amber-bg: rgba(245, 158, 11, 0.12);
   --coral: #dc2626;
   --coral-bg: rgba(220, 38, 38, 0.10);
   --ok: #10b981;
-  --radius: 14px;
+  --radius: 16px;
 }
 * { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-family: "Inter", "Plus Jakarta Sans", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
@@ -75,7 +73,7 @@ a:hover { text-decoration: underline; }
 
 .app-layout {
   display: grid;
-  grid-template-columns: 244px minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr);
   min-height: 100vh;
 }
 .sidebar {
@@ -198,8 +196,55 @@ input[type="date"] {
 }
 .card {
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 1.05rem 1.15rem;
+  border-radius: var(--radius); padding: 20px;
 }
+.card:focus-within { border-color: var(--accent); }
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 18px;
+  margin-bottom: 18px;
+}
+.bento-grid .swimlane-card { margin-bottom: 0; height: 100%; }
+.col-12 { grid-column: span 12; }
+.col-8 { grid-column: span 8; }
+.col-6 { grid-column: span 6; }
+.col-4 { grid-column: span 4; }
+.col-3 { grid-column: span 3; }
+@media (max-width: 1180px) {
+  .col-8, .col-4 { grid-column: span 12; }
+  .col-3 { grid-column: span 6; }
+}
+@media (max-width: 720px) {
+  .col-6, .col-3 { grid-column: span 12; }
+}
+.bento-eyebrow {
+  font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--text-muted); font-weight: 700;
+}
+.bento-grid > .card { min-width: 0; }
+.bento-stat-num {
+  font-size: 1.75rem; font-weight: 750; letter-spacing: -0.025em;
+  line-height: 1.1; color: var(--text); font-variant-numeric: tabular-nums;
+}
+.split-bar {
+  display: flex; height: 8px; border-radius: 999px; overflow: hidden;
+  background: var(--surface-2); margin: 0.55rem 0;
+}
+.split-laptop { background: #2563eb; }
+.split-mobile { background: #93c5fd; }
+.device-filter-bar {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+  background: var(--sidebar-surface); border: 1px solid var(--sidebar-border);
+  padding: 3px; border-radius: 10px; margin-bottom: 0.85rem;
+}
+.df-btn {
+  background: transparent; color: var(--sidebar-dim); border: none;
+  border-radius: 7px; padding: 0.28rem 0.35rem; font-size: 0.74rem; font-weight: 600;
+  text-align: center; cursor: pointer;
+}
+.df-btn:hover { color: #ffffff; filter: none; text-decoration: none; }
+.df-btn.active { background: var(--accent); color: #ffffff; }
 .kpi-card {
   display: flex; flex-direction: column; justify-content: space-between; gap: 0.45rem;
 }
@@ -211,6 +256,7 @@ input[type="date"] {
   display: flex; justify-content: space-between; align-items: flex-end; gap: 0.5rem;
 }
 .kpi-value { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; color: var(--text); }
+.kpi-value, .bento-stat-num, .kpi-sub, .app-bar-head, .legend-right { font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 0.78rem; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .spark-svg { width: 112px; height: 32px; flex-shrink: 0; }
 .line-svg { width: 100%; height: 72px; display: block; }
@@ -222,18 +268,18 @@ input[type="date"] {
   background: var(--surface-2); color: var(--text-dim);
   border: 1px solid var(--border);
 }
-.pill-teal { background: var(--teal-bg); color: var(--accent); border-color: rgba(37, 99, 235, 0.22); }
-.pill-indigo { background: var(--indigo-bg); color: var(--text); border-color: var(--border); }
+.pill-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(37, 99, 235, 0.22); }
+.pill-neutral { background: var(--neutral-bg); color: var(--text); border-color: var(--border); }
 .pill-sky { background: var(--sky-bg); color: var(--accent); border-color: rgba(37, 99, 235, 0.22); }
-.pill-lavender { background: var(--lavender-bg); color: var(--lavender); border-color: var(--border); }
+.pill-slate { background: var(--slate-bg); color: var(--slate); border-color: var(--border); }
 .pill-amber { background: var(--amber-bg); color: var(--amber); border-color: rgba(217, 119, 6, 0.25); }
 .pill-coral { background: var(--coral-bg); color: var(--coral); border-color: rgba(220, 38, 38, 0.25); }
 
 .swimlane-card {
   position: relative;
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 1.05rem 1.2rem;
-  margin-bottom: 1.05rem;
+  border-radius: var(--radius); padding: 20px;
+  margin-bottom: 18px;
 }
 .swim-tip {
   position: fixed; z-index: 60; pointer-events: none;
@@ -323,6 +369,9 @@ button {
   border-radius: 10px; padding: 0.48rem 0.95rem; font-size: 0.85rem; cursor: pointer;
 }
 button:hover { filter: brightness(0.94); }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 3px solid rgba(37, 99, 235, 0.45); outline-offset: 2px;
+}
 
 .meta-bar { font-size: 0.8rem; color: var(--text-dim); margin: 0.2rem 0 0.7rem; font-variant-numeric: tabular-nums; }
 .event-list { display: flex; flex-direction: column; gap: 0.55rem; }
@@ -381,6 +430,11 @@ pre.json {
 }
 @media (max-width: 560px) {
   .kpi-grid { grid-template-columns: 1fr; }
+  .main-area { padding-inline: 0.75rem; }
+  .card, .swimlane-card { padding: 16px; }
+  .bento-grid { gap: 12px; margin-bottom: 12px; }
+  .topbar { align-items: flex-start; }
+  .day-switcher { max-width: 100%; }
 }
 "#;
 
@@ -915,6 +969,20 @@ fn render_sidebar(
                         }
                     }
                 }
+                div style="margin-top:0.95rem;" {
+                    div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:0.08em;color:var(--sidebar-dim);margin-bottom:0.35rem;font-weight:700;" { "Device Filter" }
+                    div class="device-filter-bar" {
+                        a class="df-btn active" href=(format!("/?tab=overview&day={}", insights.day))
+                          hx-get=(format!("/?tab=overview&day={}&partial=1", insights.day))
+                          hx-target="#main-content" hx-swap="innerHTML" { "All" }
+                        a class="df-btn" href=(format!("/?tab=timeline&source=laptop&day={}", insights.day))
+                          hx-get=(format!("/?tab=timeline&source=laptop&day={}&partial=1", insights.day))
+                          hx-target="#main-content" hx-swap="innerHTML" { "Laptop" }
+                        a class="df-btn" href=(format!("/?tab=timeline&source=phone&day={}", insights.day))
+                          hx-get=(format!("/?tab=timeline&source=phone&day={}&partial=1", insights.day))
+                          hx-target="#main-content" hx-swap="innerHTML" { "Mobile" }
+                    }
+                }
             }
 
             div class="sidebar-foot" {
@@ -993,7 +1061,6 @@ fn render_overview_tab(
     let trend_labels: Vec<String> = insights.trends_7d.iter().map(|t| t.short_label.clone()).collect();
     let focus_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.laptop_focus_secs / 60).collect();
     let phone_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.phone_screen_secs / 60).collect();
-    let sleep_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.sleep_secs / 60).collect();
     let steps_series: Vec<i64> = insights.trends_7d.iter().map(|t| t.steps).collect();
 
     let day_sleep = if insights.sleep_secs > 0 {
@@ -1017,13 +1084,16 @@ fn render_overview_tab(
         .map(|c| (c.category.clone(), c.duration_secs))
         .collect();
 
-    html! {
-        // 1. Oura-style Daily Narrative Banner
-        section class="narrative-card" {
-            div class="narrative-eyebrow" { "Daily Digest · " (insights.day) }
-            p class="narrative-text" { (narrative) }
-        }
+    let total_screen_secs = insights.laptop_focus_secs + insights.phone_screen_secs;
+    let laptop_share_pct = if total_screen_secs > 0 {
+        ((insights.laptop_focus_secs as f64 / total_screen_secs as f64) * 100.0).round() as i64
+    } else {
+        0
+    };
+    let phone_share_pct = 100 - laptop_share_pct;
+    let focus_score = cross_analytics.focus_input_ratio_pct.unwrap_or(0);
 
+    html! {
         @let pending_idle: Vec<&IdleSuspectedBlock> = sleep
             .idle_suspected
             .iter()
@@ -1033,127 +1103,128 @@ fn render_overview_tab(
             (render_idle_suspected_card(&pending_idle, &insights.day, "overview", "Idle-Screen Check", true))
         }
 
-        // 2. Headline Wellness & Activity KPI Cards + 7-Day Trend Sparklines
-        section class="kpi-grid" aria-label="Daily KPIs and 7-day trends" {
-            article class="card kpi-card" {
-                div class="kpi-top" {
-                    span { "LAPTOP FOCUS" }
-                    @if let Some(b) = rich.laptop_battery_pct {
-                        span class="pill pill-teal" { (b) "%" (if rich.laptop_on_ac == Some(true) { " AC" } else { "" }) }
-                    } @else {
-                        span class="pill pill-teal" { "G15" }
-                    }
-                }
-                div class="kpi-mid" {
-                    div class="kpi-value" { (format_duration(insights.laptop_focus_secs * 1000)) }
-                    (charts::render_7d_bars_svg(&focus_series, &trend_labels, "#5eead4", "#234543"))
-                }
-                div class="kpi-sub" {
-                    @if insights.laptop_input_secs > 0 {
-                        "Active input " (format_duration(insights.laptop_input_secs * 1000))
-                    } @else {
-                        "7-day minutes trend"
-                    }
-                    @if rich.laptop_audio_playing || rich.laptop_mic_in_use {
-                        " · media active"
-                    }
-                }
+        // 1. Top Bento Row: Wide Activity Timeline (8 cols) + Total Screen Time & Focus Score (4 cols)
+        div class="bento-grid" {
+            div class="col-8" {
+                (charts::render_24h_swimlane(insights, &doom_cfg.packages))
             }
-
-            article class="card kpi-card" {
-                div class="kpi-top" {
-                    span { "PHONE SCREEN" }
-                    @if let Some(b) = rich.phone_battery_pct {
-                        span class="pill pill-lavender" { (b) "%" (if rich.phone_is_charging == Some(true) { " ⚡" } else { "" }) }
-                    } @else {
-                        span class="pill pill-lavender" { "A33" }
-                    }
-                }
-                div class="kpi-mid" {
-                    div class="kpi-value" { (format_duration(insights.phone_screen_secs * 1000)) }
-                    (charts::render_7d_bars_svg(&phone_series, &trend_labels, "#111111", "#e4e4e7"))
-                }
-                div class="kpi-sub" {
-                    (insights.phone_notifications) " notification(s)"
-                    @if let Some((top_n_app, top_n_cnt)) = insights.phone_notif_apps.first() {
-                        " · top " (top_n_app) " (" (top_n_cnt) ")"
-                    }
-                }
-            }
-
-            article class="card kpi-card" {
-                div class="kpi-top" {
-                    span { "REST & SLEEP (EST.)" }
-                    @if let Some((_, _, chg, conf)) = &insights.sleep_window {
-                        span class="pill pill-indigo" {
-                            (conf) (if *chg { " · ⚡" } else { "" })
+            article class="card col-4 kpi-card" style="justify-content:space-between;" {
+                div {
+                    div class="kpi-top" {
+                        span class="bento-eyebrow" { "Total Screen & Focus" }
+                        @if focus_score > 0 {
+                            span class="pill pill-accent" { "Input " (focus_score) "%" }
+                        } @else {
+                            span class="pill" { (insights.day) }
                         }
-                    } @else {
-                        span class="pill" { "Standby" }
+                    }
+                    div class="bento-stat-num" style="margin-top:0.45rem;" {
+                        (format_duration(total_screen_secs * 1000))
+                    }
+                    div class="split-bar" title=(format!("Laptop {laptop_share_pct}% · Mobile {phone_share_pct}%")) {
+                        div class="split-laptop" style=(format!("width:{laptop_share_pct}%")) {}
+                        div class="split-mobile" style=(format!("width:{phone_share_pct}%")) {}
+                    }
+                    div class="kpi-sub" style="display:flex;justify-content:space-between;" {
+                        span { "Laptop " (format_duration(insights.laptop_focus_secs * 1000)) }
+                        span { "Mobile " (format_duration(insights.phone_screen_secs * 1000)) }
                     }
                 }
-                div class="kpi-mid" {
-                    div class="kpi-value" {
-                        @if day_sleep > 0 { (format_duration(day_sleep * 1000)) } @else { "—" }
-                    }
-                    (charts::render_7d_bars_svg(&sleep_series, &trend_labels, "#2563eb", "#dbeafe"))
-                }
-                div class="kpi-sub" {
-                    @if let Some((s, e, _, _)) = &insights.sleep_window {
-                        (format_local_time(*s, insights.tz_offset_secs)) " → " (format_local_time(*e, insights.tz_offset_secs))
-                    } @else {
-                        "7d avg " (format_duration(sleep.avg_sleep_secs * 1000))
-                    }
-                }
-            }
-
-            article class="card kpi-card" {
-                div class="kpi-top" {
-                    span { "STEPS TODAY" }
-                    span class="pill pill-sky" { "Health Connect" }
-                }
-                div class="kpi-mid" {
-                    div class="kpi-value" { (day_steps) }
-                    (charts::render_7d_bars_svg(&steps_series, &trend_labels, "#7dd3fc", "#21394b"))
-                }
-                div class="kpi-sub" {
-                    "7d total " (steps.steps_last_7d)
-                    @if let Some(orig) = insights.steps_origin.as_deref().or(steps.primary_origin.as_deref()) {
-                        " · " (orig)
-                    }
-                }
-            }
-
-            (render_music_summary(insights, music, connectors))
-
-            article class="card kpi-card" {
-                div class="kpi-top" {
-                    span { "DOOMSCROLL WATCH" }
-                    @if doom_sessions.is_empty() {
-                        span class="pill pill-teal" { "Calm" }
-                    } @else {
-                        span class="pill pill-amber" { (doom_sessions.len()) " stretch" }
-                    }
-                }
-                div class="kpi-mid" {
-                    div class="kpi-value" {
-                        @if doom_sessions.is_empty() { "0" } @else { (format_duration(total_doom_secs * 1000)) }
-                    }
-                }
-                div class="kpi-sub" {
-                    "Threshold " (doom_cfg.threshold_mins) "m · "
-                    a href=(format!("/?tab=settings&day={}", insights.day)) { "Configure feeds" }
+                p class="muted-note" style="margin:0.65rem 0 0;font-size:0.8rem;line-height:1.45;color:var(--text-dim);" {
+                    (narrative)
                 }
             }
         }
 
-        // 3. 24-Hour Unified Cross-Device Rhythm Swimlane
-        (charts::render_24h_swimlane(insights, &doom_cfg.packages))
+        // 2. Daily metrics: laptop, mobile, pickups, and rest/movement
+        div class="bento-grid" {
+            article class="card col-3 kpi-card" {
+                div class="kpi-top" {
+                    span class="bento-eyebrow" { "Focus & Deep Work" }
+                    span class="pill pill-accent" { (cross_analytics.deep_focus_blocks) " deep blocks" }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (format_duration(insights.laptop_focus_secs * 1000)) }
+                    (charts::render_7d_bars_svg(&focus_series, &trend_labels, "#2563eb", "#dbeafe"))
+                }
+                div class="kpi-sub" {
+                    @if let Some(app) = &cross_analytics.longest_focus_app {
+                        "Longest block: " (app)
+                    } @else {
+                        "Focus activity for the selected day"
+                    }
+                }
+            }
 
-        // 4. Cross-Signal Analytics & 14-Day Personal Baselines
-        (render_analytics_panel(cross_analytics))
+            article class="card col-3 kpi-card" {
+                div class="kpi-top" {
+                    span class="bento-eyebrow" { "Mobile Screen" }
+                    span class="pill" { "7-day trend" }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (format_duration(insights.phone_screen_secs * 1000)) }
+                    (charts::render_7d_bars_svg(&phone_series, &trend_labels, "#64748b", "#e4e4e7"))
+                }
+                div class="kpi-sub" {
+                    "Secondary device · 7-day trend"
+                }
+            }
 
-        // 5. Category Ring + Top Apps Breakdown
+            article class="card col-3 kpi-card" {
+                div class="kpi-top" {
+                    span class="bento-eyebrow" { "Pickups & Alerts" }
+                    @if doom_sessions.is_empty() {
+                        span class="pill pill-accent" { "Calm" }
+                    } @else {
+                        span class="pill pill-amber" { (doom_sessions.len()) " doomscroll" }
+                    }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (cross_analytics.phone_unlocks_day) }
+                }
+                div class="kpi-sub" {
+                    (insights.phone_notifications) " alerts"
+                    @if let Some((top_n_app, top_n_cnt)) = insights.phone_notif_apps.first() {
+                        " · top " (top_n_app) " (" (top_n_cnt) ")"
+                    }
+                }
+                div class="kpi-sub" {
+                    "Doomscroll "
+                    @if doom_sessions.is_empty() { "0m" } @else { (format_duration(total_doom_secs * 1000)) }
+                    " · "
+                    a href=(format!("/?tab=settings&day={}", insights.day)) { "Rules" }
+                }
+            }
+
+            article class="card col-3 kpi-card" {
+                div class="kpi-top" {
+                    span class="bento-eyebrow" { "Rest & Movement" }
+                    @if let Some((_, _, chg, conf)) = &insights.sleep_window {
+                        span class="pill" { (conf) (if *chg { " · ⚡" } else { "" }) }
+                    } @else {
+                        span class="pill" { "Daily" }
+                    }
+                }
+                div class="kpi-mid" {
+                    div class="kpi-value" { (day_steps) }
+                    (charts::render_7d_bars_svg(&steps_series, &trend_labels, "#2563eb", "#dbeafe"))
+                }
+                div class="kpi-sub" {
+                    "Steps today · 7-day " (steps.steps_last_7d)
+                }
+                div class="kpi-sub" {
+                    "Sleep "
+                    @if day_sleep > 0 { (format_duration(day_sleep * 1000)) } @else { "—" }
+                    @if sleep.avg_sleep_secs > 0 {
+                        " · 7d avg " (format_duration(sleep.avg_sleep_secs * 1000))
+                    } @else {
+                        " · no recent baseline"
+                    }
+                }
+            }
+        }
+
+        // 3. Top Used Apps & Domains + Laptop Focus Share
         div class="two-col" {
             section class="card" {
                 div class="section-head" {
@@ -1169,7 +1240,7 @@ fn render_overview_tab(
 
             section class="card" {
                 div class="section-head" {
-                    span class="section-title" { "Top Apps & Domains" }
+                    span class="section-title" { "Top Used Apps" }
                     div class="seg-tabs" {
                         button type="button" class="seg-btn active" onclick="window.switchTopPanel('laptop', this)" { "Laptop" }
                         button type="button" class="seg-btn" onclick="window.switchTopPanel('phone', this)" { "Phone" }
@@ -1182,7 +1253,7 @@ fn render_overview_tab(
                     (render_app_bars(&insights.laptop_top_apps, "#2563eb"))
                 }
                 div id="top-panel-phone" style="display:none;" {
-                    (render_app_bars(&insights.phone_top_apps, "#111111"))
+                    (render_app_bars(&insights.phone_top_apps, "#93c5fd"))
                 }
                 @if !insights.browser_domains.is_empty() {
                     div id="top-panel-domains" style="display:none;" {
@@ -1192,13 +1263,16 @@ fn render_overview_tab(
             }
         }
 
+        // 4. Cross-Signal Analytics & 14-Day Personal Baselines
+        (render_analytics_panel(cross_analytics))
+
         @if insights.code_activity.is_some() || insights.health_summary.is_some() {
             div class="two-col" {
                 @if insights.code_activity.is_some() || insights.health_summary.is_some() {
                     section class="card" {
                         div class="section-head" {
                             span class="section-title" { "Code & Health Summary" }
-                            span class="pill pill-teal" { "Connectors" }
+                            span class="pill pill-accent" { "Connectors" }
                         }
                         @if let Some(ca) = &insights.code_activity {
                             div class="doom-session" {
@@ -1260,7 +1334,7 @@ fn render_analytics_panel(an: &AnalyticsSummaryResponse) -> Markup {
             section class="card" {
                 div class="section-head" {
                     span class="section-title" { "Cross-Signal Patterns" }
-                    span class="pill pill-teal" { (an.window_days) "d window" }
+                    span class="pill pill-accent" { (an.window_days) "d window" }
                 }
                 @if an.insights.is_empty() {
                     div class="muted-note" { "Collecting more focus, screen, and sleep signals to unlock cross-signal patterns." }
@@ -1268,7 +1342,7 @@ fn render_analytics_panel(an: &AnalyticsSummaryResponse) -> Markup {
                     div class="app-bars" {
                         @for item in &an.insights {
                             @let pill_cls = match item.tone.as_str() {
-                                "positive" => "pill pill-teal",
+                                "positive" => "pill pill-accent",
                                 "warn" => "pill pill-amber",
                                 _ => "pill",
                             };
@@ -1309,7 +1383,7 @@ fn render_analytics_panel(an: &AnalyticsSummaryResponse) -> Markup {
                                 div class="cov-meta" { (today_lbl) " · " (base_lbl) }
                             }
                             @if let Some(d) = b.delta_pct {
-                                @let cls = if d > 0 { "pill pill-teal" } else if d < 0 { "pill pill-amber" } else { "pill" };
+                                @let cls = if d > 0 { "pill pill-accent" } else if d < 0 { "pill pill-amber" } else { "pill" };
                                 span class=(cls) { (if d > 0 { "+" } else { "" }) (d) "%" }
                             } @else {
                                 span class="pill" { "—" }
@@ -1447,7 +1521,7 @@ fn render_backup_status(marker: Option<&BackupMarker>, now_ms: i64) -> Markup {
                 strong { "Last backup" }
                 @if let Some(m) = marker {
                     @let fresh = now_ms.saturating_sub(m.timestamp_utc_ms) <= STALE_AFTER_MS;
-                    span class=(if fresh { "pill pill-teal" } else { "pill pill-amber" }) {
+                    span class=(if fresh { "pill pill-accent" } else { "pill pill-amber" }) {
                         (format_relative_age(now_ms, m.timestamp_utc_ms))
                     }
                 } @else {
@@ -1483,10 +1557,10 @@ fn render_health_tab(
                     span class="section-title" { "Laptop Telemetry & Overhead" }
                     div style="display:flex;gap:0.35rem;flex-wrap:wrap;" {
                         @if insights.laptop_docked == Some(true) {
-                            span class="pill pill-teal" { "Docked" }
+                            span class="pill pill-accent" { "Docked" }
                         }
                         @if let Some((gpct, gtemp)) = insights.gpu_latest {
-                            span class="pill pill-indigo" {
+                            span class="pill pill-neutral" {
                                 (format!("GPU {gpct:.0}%"))
                                 @if let Some(gt) = gtemp { (format!(" · {gt:.0}°C")) }
                             }
@@ -1549,7 +1623,7 @@ fn render_health_tab(
                     div class="doom-session" {
                         div style="display:flex;justify-content:space-between;align-items:center;" {
                             strong { (d.name) " (" (d.kind) ")" }
-                            span class=(if !d.revoked && fresh { "pill pill-teal" } else { "pill pill-amber" }) {
+                            span class=(if !d.revoked && fresh { "pill pill-accent" } else { "pill pill-amber" }) {
                                 @if d.revoked { "revoked" } @else if let Some(seen) = d.last_seen_utc_ms { (format_relative_age(now_ms, seen)) } @else { "never seen" }
                             }
                         }
@@ -1562,7 +1636,7 @@ fn render_health_tab(
             section class="card" {
                 div class="section-head" {
                     span class="section-title" { "Pull Connectors" }
-                    span class="pill pill-indigo" { (connectors.len()) " active" }
+                    span class="pill pill-neutral" { (connectors.len()) " active" }
                 }
                 @if connectors.is_empty() {
                     div class="muted-note" { "No external pull connectors active." }
@@ -1574,7 +1648,7 @@ fn render_health_tab(
                                 @if let Some(err) = &c.last_error {
                                     span class="pill pill-coral" { (err) }
                                 } @else if c.backfill_done {
-                                    span class="pill pill-teal" { "Synced" }
+                                    span class="pill pill-accent" { "Synced" }
                                 } @else {
                                     span class="pill pill-sky" { "Backfilling" }
                                 }
@@ -1657,7 +1731,7 @@ fn render_idle_suspected_card(
                             ")"
                             @if blk.status != "pending" {
                                 " "
-                                span class=(if blk.status == "confirmed" { "pill pill-teal" } else { "pill" }) {
+                                span class=(if blk.status == "confirmed" { "pill pill-accent" } else { "pill" }) {
                                     (blk.status)
                                 }
                             }
@@ -1669,7 +1743,7 @@ fn render_idle_suspected_card(
                                     input type="hidden" name="decision" value="confirmed";
                                     input type="hidden" name="day" value=(day);
                                     input type="hidden" name="tab" value=(tab);
-                                    button type="submit" style="background:var(--teal-bg);color:var(--teal);border:1px solid rgba(94,234,212,0.35);" {
+                                    button type="submit" style="background:var(--accent-soft);color:var(--accent);border:1px solid rgba(37,99,235,0.35);" {
                                         "Yes, asleep"
                                     }
                                 }
@@ -1734,7 +1808,7 @@ fn render_settings_tab(
             section class="card" {
                 div class="section-head" {
                     span class="section-title" { "Privacy & Security Posture" }
-                    span class="pill pill-teal" { "Tailscale-only" }
+                    span class="pill pill-accent" { "Tailscale-only" }
                 }
                 div class="app-bars" {
                     div class="cov-meta" { "• Allow-listed metadata schemas only — zero window titles, URLs, paths, or keystrokes." }
@@ -1828,6 +1902,7 @@ fn music_has_asleep_filter_ui(insights: &DayInsights, summary: &MusicSummary) ->
         || insights.music_likely_asleep_day > 0
 }
 
+#[allow(dead_code)]
 fn render_music_summary(
     insights: &DayInsights,
     summary: &MusicSummary,
@@ -1860,7 +1935,7 @@ fn render_music_summary(
                     @if c.last_error.is_some() {
                         span class="pill pill-amber" { "Error" }
                     } @else if c.backfill_done {
-                        span class="pill pill-lavender" { "Synced" }
+                        span class="pill pill-slate" { "Synced" }
                     } @else {
                         span class="pill pill-sky" { "Backfilling" }
                     }
@@ -2054,7 +2129,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 (Some(t), Some(a)) => format!("{t} — {a}"),
                 _ => "Music listen".to_owned(),
             };
-            (label, "pill pill-lavender", false)
+            (label, "pill pill-slate", false)
         }
         "screen_session" => {
             let app = ev.metadata.get("app").and_then(Value::as_str);
@@ -2066,7 +2141,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 (None, Some(p)) => p.to_owned(),
                 _ => "Phone session".to_owned(),
             };
-            (label, "pill pill-lavender", false)
+            (label, "pill pill-slate", false)
         }
         "app_focus" => {
             let app = ev
@@ -2075,7 +2150,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .and_then(Value::as_str)
                 .unwrap_or("Laptop focus");
             let cat = queries::classify_laptop_app(app);
-            (format!("{app} [{cat}]"), "pill pill-teal", false)
+            (format!("{app} [{cat}]"), "pill pill-accent", false)
         }
         "steps" => {
             let count = ev.value.unwrap_or(0.0).round() as i64;
@@ -2098,7 +2173,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 .get("count")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| ev.value.unwrap_or(0.0).round() as u64);
-            (format!("{count} notification(s) · {pkg}"), "pill pill-lavender", true)
+            (format!("{count} notification(s) · {pkg}"), "pill pill-slate", true)
         }
         "battery_sample" => {
             let pct = ev
@@ -2121,7 +2196,7 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                     "Phone battery {pct}%{}",
                     if chg { format!(" (charging · {src})") } else { String::new() }
                 ),
-                "pill pill-teal",
+                "pill pill-accent",
                 true,
             )
         }
@@ -2514,7 +2589,7 @@ mod tests {
         .expect("valid backup marker json");
         let fresh_html = super::render_backup_status(Some(&fresh_marker), now_ms).into_string();
         assert!(fresh_html.contains("Last backup"));
-        assert!(fresh_html.contains("pill-teal"));
+        assert!(fresh_html.contains("pill-accent"));
         assert!(fresh_html.contains("2h ago"));
         assert!(fresh_html.contains("mode verify"));
         assert!(fresh_html.contains("verified"));

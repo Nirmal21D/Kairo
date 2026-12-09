@@ -124,7 +124,7 @@ fun SettingsScreen(
                     Icon(
                         Icons.Rounded.VpnKey,
                         contentDescription = null,
-                        tint = TelemetryColors.Cyan,
+                        tint = TelemetryColors.Accent,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(

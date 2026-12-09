@@ -33,6 +33,7 @@ data class DailyPhoneInsights(
     val totalScreenMs: Long = 0L,
     val notificationCount: Long = 0L,
     val topApps: List<TodayAppSummary> = emptyList(),
+    val hourlyScreenMs: List<Long> = List(24) { 0L },
     val longestFeedStreakMs: Long = 0L,
     val longestFeedPackage: String? = null,
 )
@@ -360,6 +361,7 @@ object UsageCollector {
         var notifCount = 0L
         val byApp = LinkedHashMap<String, TodayAppSummary>()
         val feedSessions = mutableListOf<Triple<Long, Long, String>>()
+        val hourlyScreenMs = LongArray(24)
 
         for (d in reduced.drafts) {
             when (d.kind) {
@@ -367,6 +369,20 @@ object UsageCollector {
                     val dur = (d.endUtcMs - d.startUtcMs).coerceAtLeast(0L)
                     if (dur <= 0L) continue
                     totalScreenMs += dur
+                    var cursorMs = d.startUtcMs
+                    while (cursorMs < d.endUtcMs) {
+                        val localHour = Instant.ofEpochMilli(cursorMs).atZone(ZoneId.systemDefault())
+                        val nextHourMs = localHour
+                            .withMinute(0)
+                            .withSecond(0)
+                            .withNano(0)
+                            .plusHours(1)
+                            .toInstant()
+                            .toEpochMilli()
+                        val segmentEndMs = minOf(d.endUtcMs, maxOf(cursorMs + 1L, nextHourMs))
+                        hourlyScreenMs[localHour.hour] += segmentEndMs - cursorMs
+                        cursorMs = segmentEndMs
+                    }
                     val obj = Json.parseToJsonElement(d.metadataJson).jsonObject
                     val pkg = obj["package"]?.jsonPrimitive?.content ?: "(private)"
                     val app = obj["app"]?.jsonPrimitive?.content ?: pkg
@@ -418,6 +434,7 @@ object UsageCollector {
             totalScreenMs = totalScreenMs,
             notificationCount = notifCount,
             topApps = topApps,
+            hourlyScreenMs = hourlyScreenMs.toList(),
             longestFeedStreakMs = maxStreakMs,
             longestFeedPackage = maxPkg,
         )

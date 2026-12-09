@@ -40,57 +40,60 @@ data class TelemetryPalette(
     val textMuted: Color,
     val ok: Color,
     val okBg: Color,
-    val cyan: Color,
-    val cyanBg: Color,
-    val violet: Color,
-    val violetBg: Color,
-    val indigo: Color,
+    val accent: Color,
+    val accentBg: Color,
+    val secondary: Color,
+    val secondaryBg: Color,
+    val accentStrong: Color,
     val warn: Color,
     val warnBg: Color,
     val err: Color,
     val errBg: Color,
+    val apricot: Color,
 )
 
 private val LightEspressoPalette = TelemetryPalette(
     bg = Color(0xFFFBF8F3),          // 60% Soft Oat Cream
     surface = Color(0xFFFFFFFF),     // Elevated white card
     surfaceHigh = Color(0xFFF3ECE1),
-    border = Color(0xFFE7DEC8),
+    border = Color(0xFFE7DFD5),      // Exact hairline border
     textPrimary = Color(0xFF2B1E16), // 30% Deep Espresso Brown
     textSecondary = Color(0xFF6B5647),
     textMuted = Color(0xFF947E6E),
     ok = Color(0xFF15803D),          // Forest green (healthy)
     okBg = Color(0xFFDCFCE7),
-    cyan = Color(0xFFEA580C),        // 10% Vibrant Tangerine
-    cyanBg = Color(0xFFFFEDD5),
-    violet = Color(0xFF574437),      // Warm Espresso Umber (neutral secondary)
-    violetBg = Color(0xFFEFE7DC),
-    indigo = Color(0xFFC2410C),      // Burnt Tangerine
+    accent = Color(0xFFEA580C),      // 10% Vibrant Tangerine
+    accentBg = Color(0xFFFFEDD5),
+    secondary = Color(0xFF574437),   // Warm Espresso Umber (neutral secondary)
+    secondaryBg = Color(0xFFEFE7DC),
+    accentStrong = Color(0xFFC2410C), // Burnt Tangerine
     warn = Color(0xFFD97706),
     warnBg = Color(0xFFFEF3C7),
     err = Color(0xFFDC2626),
     errBg = Color(0xFFFEE2E2),
+    apricot = Color(0xFFFDBA74),     // Secondary comparison tint
 )
 
 private val DarkEspressoPalette = TelemetryPalette(
     bg = Color(0xFF17120E),          // 60% Dark Espresso
     surface = Color(0xFF241C16),     // Elevated cocoa card
     surfaceHigh = Color(0xFF31261E),
-    border = Color(0xFF3A2D23),
+    border = Color(0xFF332820),      // Exact hairline border
     textPrimary = Color(0xFFF7F2EB), // 30% Warm Linen
     textSecondary = Color(0xFFC7B9A8),
     textMuted = Color(0xFF8E7D6C),
     ok = Color(0xFF4ADE80),
     okBg = Color(0xFF052E16),
-    cyan = Color(0xFFFB923C),        // 10% Soft Sunset Orange
-    cyanBg = Color(0xFF431407),
-    violet = Color(0xFFD6C7B6),      // Warm Taupe (neutral secondary)
-    violetBg = Color(0xFF2D231B),
-    indigo = Color(0xFFFDBA74),      // Soft Amber
+    accent = Color(0xFFFB923C),      // 10% Soft Sunset Orange
+    accentBg = Color(0xFF431407),
+    secondary = Color(0xFFD6C7B6),   // Warm Taupe (neutral secondary)
+    secondaryBg = Color(0xFF2D231B),
+    accentStrong = Color(0xFFFDBA74), // Soft Amber
     warn = Color(0xFFFBBF24),
     warnBg = Color(0xFF451A03),
     err = Color(0xFFF87171),
     errBg = Color(0xFF450A0A),
+    apricot = Color(0xFFFDBA74),     // Secondary comparison tint
 )
 
 private val LocalTelemetryPalette = staticCompositionLocalOf { DarkEspressoPalette }
@@ -105,26 +108,27 @@ object TelemetryColors {
     val TextMuted: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.textMuted
     val Ok: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.ok
     val OkBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.okBg
-    val Cyan: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.cyan
-    val CyanBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.cyanBg
-    val Violet: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.violet
-    val VioletBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.violetBg
-    val Indigo: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.indigo
+    val Accent: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.accent
+    val AccentBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.accentBg
+    val Secondary: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.secondary
+    val SecondaryBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.secondaryBg
+    val AccentStrong: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.accentStrong
     val Warn: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.warn
     val WarnBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.warnBg
     val Err: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.err
     val ErrBg: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.errBg
+    val Apricot: Color @Composable @ReadOnlyComposable get() = LocalTelemetryPalette.current.apricot
 }
 
 private val LightEspressoColorScheme = lightColorScheme(
-    primary = LightEspressoPalette.cyan,
-    onPrimary = Color.White,
-    primaryContainer = LightEspressoPalette.cyanBg,
-    onPrimaryContainer = LightEspressoPalette.cyan,
-    secondary = LightEspressoPalette.violet,
+    primary = LightEspressoPalette.accent,
+    onPrimary = LightEspressoPalette.textPrimary,
+    primaryContainer = LightEspressoPalette.accentBg,
+    onPrimaryContainer = LightEspressoPalette.textPrimary,
+    secondary = LightEspressoPalette.secondary,
     onSecondary = Color.White,
-    secondaryContainer = LightEspressoPalette.violetBg,
-    onSecondaryContainer = LightEspressoPalette.violet,
+    secondaryContainer = LightEspressoPalette.secondaryBg,
+    onSecondaryContainer = LightEspressoPalette.secondary,
     tertiary = LightEspressoPalette.ok,
     onTertiary = Color.White,
     tertiaryContainer = LightEspressoPalette.okBg,
@@ -143,14 +147,14 @@ private val LightEspressoColorScheme = lightColorScheme(
 )
 
 private val DarkEspressoColorScheme = darkColorScheme(
-    primary = DarkEspressoPalette.cyan,
+    primary = DarkEspressoPalette.accent,
     onPrimary = Color(0xFF17120E),
-    primaryContainer = DarkEspressoPalette.cyanBg,
-    onPrimaryContainer = DarkEspressoPalette.cyan,
-    secondary = DarkEspressoPalette.violet,
+    primaryContainer = DarkEspressoPalette.accentBg,
+    onPrimaryContainer = DarkEspressoPalette.accent,
+    secondary = DarkEspressoPalette.secondary,
     onSecondary = Color(0xFF17120E),
-    secondaryContainer = DarkEspressoPalette.violetBg,
-    onSecondaryContainer = DarkEspressoPalette.violet,
+    secondaryContainer = DarkEspressoPalette.secondaryBg,
+    onSecondaryContainer = DarkEspressoPalette.secondary,
     tertiary = DarkEspressoPalette.ok,
     onTertiary = Color(0xFF052E16),
     tertiaryContainer = DarkEspressoPalette.okBg,

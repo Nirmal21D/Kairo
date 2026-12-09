@@ -18,6 +18,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -255,6 +256,13 @@ private fun CollectorScreen(
             )
         },
         bottomBar = {
+            val navItemColors = NavigationBarItemDefaults.colors(
+                selectedIconColor = TelemetryColors.AccentStrong,
+                selectedTextColor = TelemetryColors.AccentStrong,
+                selectedIndicatorColor = TelemetryColors.AccentBg,
+                unselectedIconColor = TelemetryColors.TextMuted,
+                unselectedTextColor = TelemetryColors.TextMuted,
+            )
             NavigationBar(
                 containerColor = TelemetryColors.Surface,
             ) {
@@ -263,6 +271,7 @@ private fun CollectorScreen(
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Rounded.Dashboard, contentDescription = null) },
                     label = { Text("Today") },
+                    colors = navItemColors,
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -271,7 +280,7 @@ private fun CollectorScreen(
                         BadgedBox(
                             badge = {
                                 if (!diagnostics.hasCompletedAppReview) {
-                                    Badge(containerColor = TelemetryColors.Violet)
+                                    Badge(containerColor = TelemetryColors.Secondary)
                                 }
                             },
                         ) {
@@ -279,12 +288,14 @@ private fun CollectorScreen(
                         }
                     },
                     label = { Text("Privacy") },
+                    colors = navItemColors,
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
                     label = { Text("Settings") },
+                    colors = navItemColors,
                 )
             }
         },

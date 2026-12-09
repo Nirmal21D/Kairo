@@ -142,7 +142,7 @@ pub fn render_category_donut(
     center_secondary: &str,
 ) -> Markup {
     let total: i64 = categories.iter().map(|(_, s)| *s).sum();
-    let palette = ["#2563eb", "#111111", "#52525b", "#0ea5e9", "#94a3b8", "#d4d4d8"];
+    let palette = ["#2563eb", "#111111", "#64748b", "#93c5fd", "#94a3b8", "#d4d4d8"];
     let r = 42.0f64;
     let c = 2.0 * std::f64::consts::PI * r;
     let mut offset = 0.0f64;
@@ -150,7 +150,7 @@ pub fn render_category_donut(
     html! {
         div class="donut-wrap" {
             svg class="donut-svg" viewBox="0 0 110 110" role="img" aria-label="Category share ring" {
-                circle cx="55" cy="55" r=(r) fill="none" stroke="#1e2736" stroke-width="11" {}
+                circle cx="55" cy="55" r=(r) fill="none" stroke="#e4e4e7" stroke-width="11" {}
                 @if total > 0 {
                     @for (idx, (cat, secs)) in categories.iter().take(6).enumerate() {
                         @let dash = (*secs as f64 / total as f64) * c;
@@ -166,8 +166,8 @@ pub fn render_category_donut(
                         @let _ = { offset += dash; };
                     }
                 }
-                text x="55" y="52" text-anchor="middle" fill="#eef2f7" font-size="13" font-weight="650" { (center_primary) }
-                text x="55" y="67" text-anchor="middle" fill="#8d99ae" font-size="8.5" { (center_secondary) }
+                text x="55" y="52" text-anchor="middle" fill="#111111" font-size="13" font-weight="650" { (center_primary) }
+                text x="55" y="67" text-anchor="middle" fill="#71717a" font-size="8.5" { (center_secondary) }
             }
             div class="donut-legend" {
                 @if categories.is_empty() {
@@ -237,10 +237,9 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                 }
                 div class="swim-legend" {
                     span class="leg-item" { span class="legend-dot" style="background:#111111" {} "Rest/Sleep" }
-                    span class="leg-item" { span class="legend-dot" style="background:#2563eb" {} "Dev" }
-                    span class="leg-item" { span class="legend-dot" style="background:#0284c7" {} "Browser" }
-                    span class="leg-item" { span class="legend-dot" style="background:#52525b" {} "Phone" }
-                    span class="leg-item" { span class="legend-dot" style="background:#d97706" {} "Doomscroll/Media" }
+                    span class="leg-item" { span class="legend-dot" style="background:#2563eb" {} "Laptop" }
+                    span class="leg-item" { span class="legend-dot" style="background:#93c5fd" {} "Mobile" }
+                    span class="leg-item" { span class="legend-dot" style="background:#d97706" {} "Doomscroll" }
                 }
             }
 
@@ -280,7 +279,7 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                         @let fill = match blk.lane {
                             SwimLane::Rest => if blk.category == "Sleep" { "#111111" } else { "#a1a1aa" },
                             SwimLane::Laptop => color_for_category(&blk.category, "#2563eb"),
-                            SwimLane::Phone => if is_doom { "#d97706" } else { "#52525b" },
+                            SwimLane::Phone => if is_doom { "#d97706" } else { "#93c5fd" },
                             SwimLane::Calendar => "#10b981",
                         };
                         @let opacity = if blk.lane == SwimLane::Rest && blk.category != "Sleep" { "0.35" } else { "0.92" };
@@ -319,10 +318,10 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
 
 fn color_for_category<'a>(cat: &str, fallback: &'a str) -> &'a str {
     match cat {
-        "Dev" => "#5eead4",
-        "Browser" => "#7dd3fc",
-        "Comms" => "#f6ad55",
-        "Media" => "#0ea5e9",
+        "Dev" => "#2563eb",
+        "Browser" => "#60a5fa",
+        "Comms" => "#64748b",
+        "Media" => "#93c5fd",
         "Private" => "#64748b",
         "Other" => "#94a3b8",
         _ => fallback,

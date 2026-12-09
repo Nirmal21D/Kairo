@@ -1,5 +1,6 @@
 package com.personaltelemetry.collector.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,8 +37,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,9 +109,9 @@ fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(padding)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = 16.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (diagnostics.authErrorWarning.isNotEmpty()) {
             ActionCard(
@@ -122,8 +127,8 @@ fun HomeScreen(
                 title = "Connect your Tailscale Hub",
                 body = "Set your hub URL and bearer token in Settings to begin syncing.",
                 ctaLabel = "Open Settings",
-                accent = TelemetryColors.Cyan,
-                accentBg = TelemetryColors.CyanBg,
+                accent = TelemetryColors.AccentStrong,
+                accentBg = TelemetryColors.AccentBg,
                 onClick = onOpenSettingsTab,
             )
         } else if (!usageAccessGranted) {
@@ -131,8 +136,8 @@ fun HomeScreen(
                 title = "Enable Usage Data Access",
                 body = "Required to measure app time and screen standby cycles locally.",
                 ctaLabel = "Grant Access",
-                accent = TelemetryColors.Cyan,
-                accentBg = TelemetryColors.CyanBg,
+                accent = TelemetryColors.AccentStrong,
+                accentBg = TelemetryColors.AccentBg,
                 onClick = { UsagePermissionHelper.openUsageAccessSettings(context) },
             )
         } else if (!diagnostics.hasCompletedAppReview) {
@@ -140,8 +145,8 @@ fun HomeScreen(
                 title = "Confirm App Privacy Rules",
                 body = "$privateAppsCount of $totalAppsCount installed apps are pre-protected as (private).",
                 ctaLabel = "Review Apps",
-                accent = TelemetryColors.Violet,
-                accentBg = TelemetryColors.VioletBg,
+                accent = TelemetryColors.AccentStrong,
+                accentBg = TelemetryColors.SecondaryBg,
                 onClick = onOpenPrivacyTab,
             )
         }
@@ -165,6 +170,16 @@ fun HomeScreen(
             }
         }
 
+        // Hero Screen Time Ring Bento Card
+        HeroScreenRingCard(
+            todayScreenMs = todayScreenMs,
+            todaySteps = todaySteps,
+            doomStreakMins = doomStreakMins,
+            isPaused = isPaused,
+            nowMs = nowMs,
+            lastSyncMs = diagnostics.lastSyncUtcMs,
+        )
+
         // Oura-style Calm Daily Digest Narrative
         DailyNarrativeCard(
             diagnostics = diagnostics,
@@ -181,7 +196,7 @@ fun HomeScreen(
 
         // 2x2 Today KPI Grid
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             StatTile(
@@ -195,7 +210,7 @@ fun HomeScreen(
                     "$privateAppsCount protected apps"
                 },
                 icon = Icons.Rounded.Smartphone,
-                accent = TelemetryColors.Violet,
+                accent = TelemetryColors.Secondary,
             )
             StatTile(
                 modifier = Modifier.weight(1f),
@@ -207,12 +222,12 @@ fun HomeScreen(
                     "Tap Sync to read"
                 },
                 icon = Icons.AutoMirrored.Rounded.DirectionsWalk,
-                accent = TelemetryColors.Cyan,
+                accent = TelemetryColors.Accent,
             )
         }
 
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             StatTile(
@@ -221,7 +236,7 @@ fun HomeScreen(
                 value = todayNotifs.toString(),
                 sub = "Package interrupts today",
                 icon = Icons.Rounded.Notifications,
-                accent = TelemetryColors.Indigo,
+                accent = TelemetryColors.AccentStrong,
             )
             StatTile(
                 modifier = Modifier.weight(1f),
@@ -236,6 +251,8 @@ fun HomeScreen(
                 accent = if (doomStreakMins >= 20L) TelemetryColors.Warn else TelemetryColors.Ok,
             )
         }
+
+        HourlyActivityCard(hourlyScreenMs = dailyInsights.hourlyScreenMs)
 
         // Offline Top Apps Card
         SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -286,7 +303,9 @@ fun HomeScreen(
                             )
                             Text(
                                 text = formatDurationHuman(entry.durationMs),
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodySmall.merge(
+                                    TextStyle(fontFeatureSettings = "tnum"),
+                                ),
                                 color = TelemetryColors.TextSecondary,
                             )
                         }
@@ -302,7 +321,7 @@ fun HomeScreen(
                                     .fillMaxWidth(frac)
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(if (isPrivate) TelemetryColors.TextMuted else TelemetryColors.Violet),
+                                    .background(if (isPrivate) TelemetryColors.TextMuted else TelemetryColors.Accent),
                             )
                         }
                     }
@@ -322,8 +341,8 @@ fun HomeScreen(
                 enabled = !isPaused,
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = TelemetryColors.Ok,
-                    contentColor = Color(0xFF061B19),
+                    containerColor = TelemetryColors.Accent,
+                    contentColor = TelemetryColors.TextPrimary,
                 ),
                 onClick = {
                     scope.launch {
@@ -413,6 +432,157 @@ fun HomeScreen(
                 )
                 Spacer(Modifier.size(6.dp))
                 Text(if (isPaused) "Resume" else "Pause")
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroScreenRingCard(
+    todayScreenMs: Long,
+    todaySteps: Long,
+    doomStreakMins: Long,
+    isPaused: Boolean,
+    nowMs: Long,
+    lastSyncMs: Long,
+) {
+    val syncLabel = when {
+        isPaused -> "Paused"
+        lastSyncMs > 0L -> "Synced ${formatRelativeTime(nowMs, lastSyncMs)}"
+        else -> "Not synced yet"
+    }
+    val ringTrackColor = TelemetryColors.SurfaceHigh
+    val ringAccentColor = TelemetryColors.Accent
+    SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "SCREEN TIME TODAY",
+                style = MaterialTheme.typography.labelSmall,
+                color = TelemetryColors.TextSecondary,
+                fontWeight = FontWeight.SemiBold,
+            )
+            StatusPill(
+                label = syncLabel,
+                fg = if (isPaused) TelemetryColors.Warn else TelemetryColors.TextSecondary,
+                bg = if (isPaused) TelemetryColors.WarnBg else TelemetryColors.SurfaceHigh,
+                showDot = true,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(192.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.size(164.dp)) {
+                val stroke = 12.dp.toPx()
+                drawArc(
+                    color = ringTrackColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                val dayProgress = (todayScreenMs.toFloat() / (24f * 60f * 60f * 1000f)).coerceIn(0f, 1f)
+                if (dayProgress > 0f) {
+                    drawArc(
+                        color = ringAccentColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * dayProgress,
+                        useCenter = false,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    formatDurationHuman(todayScreenMs),
+                    style = TextStyle(
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum",
+                        color = TelemetryColors.TextPrimary,
+                    ),
+                )
+                Text("screen active", style = MaterialTheme.typography.bodySmall, color = TelemetryColors.TextMuted)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            HeroMetric("Steps", String.format(Locale.US, "%,d", todaySteps))
+            HeroMetric("Longest feed", if (doomStreakMins >= 20L) "${doomStreakMins}m" else "—")
+        }
+    }
+}
+
+@Composable
+private fun HeroMetric(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = TelemetryColors.TextMuted)
+        Text(
+            value,
+            style = MaterialTheme.typography.titleSmall.merge(
+                TextStyle(fontFeatureSettings = "tnum"),
+            ),
+            color = TelemetryColors.TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun HourlyActivityCard(hourlyScreenMs: List<Long>) {
+    val maxMs = hourlyScreenMs.maxOrNull()?.coerceAtLeast(1L) ?: 1L
+    val activeBarColor = TelemetryColors.Accent
+    val emptyBarColor = TelemetryColors.SurfaceHigh
+    SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            "HOURLY ACTIVITY",
+            style = MaterialTheme.typography.labelSmall,
+            color = TelemetryColors.TextSecondary,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(76.dp)
+                .semantics {
+                    contentDescription = "Screen activity by hour: " + hourlyScreenMs
+                        .take(24)
+                        .mapIndexed { hour, duration -> "$hour:00 ${formatDurationHuman(duration)}" }
+                        .joinToString(", ")
+                },
+        ) {
+            val count = 24
+            val gap = 3.dp.toPx()
+            val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(1f)
+            val baseline = size.height
+            hourlyScreenMs.take(count).forEachIndexed { index, durationMs ->
+                val fraction = (durationMs.toFloat() / maxMs.toFloat()).coerceIn(0f, 1f)
+                val barHeight = (baseline * fraction).coerceAtLeast(if (durationMs > 0L) 3.dp.toPx() else 2.dp.toPx())
+                drawRoundRect(
+                    color = if (durationMs > 0L) activeBarColor else emptyBarColor,
+                    topLeft = androidx.compose.ui.geometry.Offset(
+                        x = index * (barWidth + gap),
+                        y = baseline - barHeight,
+                    ),
+                    size = androidx.compose.ui.geometry.Size(barWidth, barHeight),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            listOf("00", "06", "12", "18", "23").forEach { hour ->
+                Text(hour, style = MaterialTheme.typography.labelSmall, color = TelemetryColors.TextMuted)
             }
         }
     }
@@ -535,17 +705,18 @@ private fun ActionCard(
     accentBg: Color,
     onClick: () -> Unit,
 ) {
+    val readableAccent = if (accent == TelemetryColors.Accent) TelemetryColors.AccentStrong else accent
     SurfaceCard(
         containerColor = accentBg,
         borderColor = accent.copy(alpha = 0.4f),
     ) {
-        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = accent)
+        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = readableAccent)
         Text(body, style = MaterialTheme.typography.bodySmall, color = TelemetryColors.TextPrimary)
         OutlinedButton(
             onClick = onClick,
             shape = RoundedCornerShape(10.dp),
         ) {
-            Text(ctaLabel, color = accent, fontWeight = FontWeight.SemiBold)
+            Text(ctaLabel, color = readableAccent, fontWeight = FontWeight.SemiBold)
         }
     }
 }

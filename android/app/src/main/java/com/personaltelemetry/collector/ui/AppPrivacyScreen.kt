@@ -112,8 +112,8 @@ fun AppPrivacyScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SurfaceCard(
-            containerColor = if (appReviewDone) TelemetryColors.Surface else TelemetryColors.VioletBg,
-            borderColor = if (appReviewDone) TelemetryColors.Border else TelemetryColors.Violet.copy(alpha = 0.45f),
+            containerColor = if (appReviewDone) TelemetryColors.Surface else TelemetryColors.SecondaryBg,
+            borderColor = if (appReviewDone) TelemetryColors.Border else TelemetryColors.Secondary.copy(alpha = 0.45f),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -127,7 +127,7 @@ fun AppPrivacyScreen(
                     Icon(
                         Icons.Rounded.Shield,
                         contentDescription = null,
-                        tint = if (appReviewDone) TelemetryColors.Ok else TelemetryColors.Violet,
+                        tint = if (appReviewDone) TelemetryColors.Ok else TelemetryColors.Secondary,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
@@ -212,8 +212,8 @@ fun AppPrivacyScreen(
                         PrivacySectionHeader(
                             title = "Protected Apps",
                             count = privateList.size,
-                            fg = TelemetryColors.Violet,
-                            bg = TelemetryColors.VioletBg,
+                            fg = TelemetryColors.Secondary,
+                            bg = TelemetryColors.SecondaryBg,
                         )
                     }
                     items(privateList, key = { it.packageName }) { rule ->
@@ -254,8 +254,8 @@ fun AppPrivacyScreen(
                         PrivacySectionHeader(
                             title = "Visible Apps",
                             count = visibleList.size,
-                            fg = TelemetryColors.Cyan,
-                            bg = TelemetryColors.CyanBg,
+                            fg = TelemetryColors.AccentStrong,
+                            bg = TelemetryColors.AccentBg,
                         )
                     }
                     items(visibleList, key = { it.packageName }) { rule ->
@@ -344,7 +344,7 @@ private fun AppPrivacyRowCard(
                         rule.appLabel.firstOrNull()?.uppercase() ?: "?",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = TelemetryColors.Cyan,
+                        color = TelemetryColors.AccentStrong,
                     )
                 }
             }
@@ -365,8 +365,8 @@ private fun AppPrivacyRowCard(
                     rule.autoReason?.let { reason ->
                         StatusPill(
                             label = reason,
-                            fg = TelemetryColors.Violet,
-                            bg = TelemetryColors.VioletBg,
+                            fg = TelemetryColors.Secondary,
+                            bg = TelemetryColors.SecondaryBg,
                         )
                     }
                 }
@@ -396,13 +396,13 @@ private fun AppPrivacyRowCard(
                     shape = SegmentedButtonDefaults.itemShape(index = idx, count = PrivacyMode.entries.size),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = when (candidate) {
-                            PrivacyMode.VISIBLE -> TelemetryColors.CyanBg
-                            PrivacyMode.PRIVATE -> TelemetryColors.VioletBg
+                            PrivacyMode.VISIBLE -> TelemetryColors.AccentBg
+                            PrivacyMode.PRIVATE -> TelemetryColors.SecondaryBg
                             PrivacyMode.OMIT -> TelemetryColors.ErrBg
                         },
                         activeContentColor = when (candidate) {
-                            PrivacyMode.VISIBLE -> TelemetryColors.Cyan
-                            PrivacyMode.PRIVATE -> TelemetryColors.Violet
+                            PrivacyMode.VISIBLE -> TelemetryColors.TextPrimary
+                            PrivacyMode.PRIVATE -> TelemetryColors.Secondary
                             PrivacyMode.OMIT -> TelemetryColors.Err
                         },
                     ),
