@@ -597,7 +597,7 @@ pub async fn index(
             "timeline" => (render_timeline_tab(&sources, &devices_list, &event_filter, &timeline_items, events.len())),
             "health" => (render_health_tab(&insights, &coverage, &rich, &connectors, &devices_list)),
             "settings" => (render_settings_tab(&doom_cfg, &doom_sessions, &devices_list)),
-            _ => (render_overview_tab(&insights, &cross_analytics, &steps_summary, &rich, &insights.sleep_summary, &music_summary, &connectors, &doom_cfg, &doom_sessions, &timeline_items)),
+            _ => (render_overview_tab(&insights, &cross_analytics, &steps_summary, &insights.sleep_summary, &music_summary, &connectors, &doom_cfg, &doom_sessions, &timeline_items)),
         }
     };
 
@@ -1047,7 +1047,6 @@ fn render_overview_tab(
     insights: &DayInsights,
     cross_analytics: &AnalyticsSummaryResponse,
     steps: &StepsSummary,
-    rich: &HubRichOverview,
     sleep: &SleepSummaryResponse,
     music: &MusicSummary,
     connectors: &[ConnectorView],
@@ -1148,6 +1147,8 @@ fn render_overview_tab(
                     (charts::render_7d_bars_svg(&focus_series, &trend_labels, "#2563eb", "#dbeafe"))
                 }
                 div class="kpi-sub" {
+                    "Active input " (format_duration(insights.laptop_input_secs * 1000))
+                    " · "
                     @if let Some(app) = &cross_analytics.longest_focus_app {
                         "Longest block: " (app)
                     } @else {
@@ -1211,6 +1212,9 @@ fn render_overview_tab(
                 }
                 div class="kpi-sub" {
                     "Steps today · 7-day " (steps.steps_last_7d)
+                    @if let Some(origin) = &insights.steps_origin {
+                        " · " (origin)
+                    }
                 }
                 div class="kpi-sub" {
                     "Sleep "
@@ -1225,8 +1229,8 @@ fn render_overview_tab(
         }
 
         // 3. Top Used Apps & Domains + Laptop Focus Share
-        div class="two-col" {
-            section class="card" {
+        div class="bento-grid" {
+            section class="card col-4" {
                 div class="section-head" {
                     span class="section-title" { "Laptop Focus Share" }
                     span class="pill" { (insights.laptop_categories.len()) " categories" }
@@ -1238,7 +1242,7 @@ fn render_overview_tab(
                 ))
             }
 
-            section class="card" {
+            section class="card col-4" {
                 div class="section-head" {
                     span class="section-title" { "Top Used Apps" }
                     div class="seg-tabs" {
@@ -1261,6 +1265,7 @@ fn render_overview_tab(
                     }
                 }
             }
+            (render_music_summary(insights, music, connectors))
         }
 
         // 4. Cross-Signal Analytics & 14-Day Personal Baselines
@@ -1902,7 +1907,6 @@ fn music_has_asleep_filter_ui(insights: &DayInsights, summary: &MusicSummary) ->
         || insights.music_likely_asleep_day > 0
 }
 
-#[allow(dead_code)]
 fn render_music_summary(
     insights: &DayInsights,
     summary: &MusicSummary,
@@ -1914,7 +1918,7 @@ fn render_music_summary(
         && !music_has_asleep_filter_ui(insights, summary)
     {
         return html! {
-            article class="card kpi-card" {
+            article class="card col-4 kpi-card" {
                 div class="kpi-top" {
                     span { "Music (ListenBrainz)" }
                     span class="pill" { "Off" }
@@ -1928,7 +1932,7 @@ fn render_music_summary(
     }
 
     html! {
-        article class="card kpi-card" {
+        article class="card col-4 kpi-card" {
             div class="kpi-top" {
                 span { "Music (ListenBrainz)" }
                 @if let Some(c) = lb {

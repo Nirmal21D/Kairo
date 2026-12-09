@@ -259,7 +259,7 @@ private fun CollectorScreen(
             val navItemColors = NavigationBarItemDefaults.colors(
                 selectedIconColor = TelemetryColors.AccentStrong,
                 selectedTextColor = TelemetryColors.AccentStrong,
-                selectedIndicatorColor = TelemetryColors.AccentBg,
+                indicatorColor = TelemetryColors.AccentBg,
                 unselectedIconColor = TelemetryColors.TextMuted,
                 unselectedTextColor = TelemetryColors.TextMuted,
             )
