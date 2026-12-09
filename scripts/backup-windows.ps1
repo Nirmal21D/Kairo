@@ -58,6 +58,19 @@ function Write-BackupLog {
     }
 }
 
+function Write-BackupMarker {
+    param([string]$Mode, [bool]$Verified)
+    $markerFile = Join-Path $dataDir "last-backup-ok.json"
+    $tmpFile = "$markerFile.tmp"
+    $payload = @{
+        timestamp_utc_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        mode             = $Mode
+        verified         = $Verified
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($tmpFile, $payload, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -Path $tmpFile -Destination $markerFile -Force
+}
+
 function Load-EnvConfig {
     param([string]$Path)
     if (-not (Test-Path $Path)) {
@@ -167,6 +180,7 @@ try {
                 throw "telemetry-server verify failed on restored DB (exit $vCode)"
             }
             Write-BackupLog "Weekly backup restore & integrity verification PASSED."
+            Write-BackupMarker -Mode "verify" -Verified $true
         }
         finally {
             Remove-Item $restoreDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -197,6 +211,7 @@ try {
             "--prune"
         )
         Write-BackupLog "Daily backup completed successfully."
+        Write-BackupMarker -Mode "daily" -Verified $false
     }
 }
 catch {

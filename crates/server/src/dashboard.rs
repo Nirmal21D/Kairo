@@ -1152,6 +1152,69 @@ fn render_timeline_tab(
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+struct BackupMarker {
+    timestamp_utc_ms: i64,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    verified: bool,
+}
+
+fn backup_marker_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("TELEMETRY_BACKUP_MARKER") {
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return Some(
+            std::path::PathBuf::from(local)
+                .join("PersonalTelemetryHub")
+                .join("last-backup-ok.json"),
+        );
+    }
+    None
+}
+
+fn parse_backup_marker_str(raw: &str) -> Option<BackupMarker> {
+    serde_json::from_str::<BackupMarker>(raw.trim()).ok()
+}
+
+fn load_backup_marker() -> Option<BackupMarker> {
+    let path = backup_marker_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_backup_marker_str(&raw)
+}
+
+fn render_backup_status(marker: Option<&BackupMarker>, now_ms: i64) -> Markup {
+    const STALE_AFTER_MS: i64 = 36 * 3_600_000;
+    html! {
+        div class="doom-session" {
+            div style="display:flex;justify-content:space-between;align-items:center;" {
+                strong { "Last backup" }
+                @if let Some(m) = marker {
+                    @let fresh = now_ms.saturating_sub(m.timestamp_utc_ms) <= STALE_AFTER_MS;
+                    span class=(if fresh { "pill pill-teal" } else { "pill pill-amber" }) {
+                        (format_relative_age(now_ms, m.timestamp_utc_ms))
+                    }
+                } @else {
+                    span class="pill pill-amber" { "no marker" }
+                }
+            }
+            @if let Some(m) = marker {
+                div class="cov-meta" {
+                    "mode " (m.mode.as_deref().unwrap_or("daily"))
+                    @if m.verified { " · verified" }
+                }
+            } @else {
+                div class="cov-meta" { "Run backup-windows.ps1 to record last-backup-ok.json" }
+            }
+        }
+    }
+}
+
 fn render_health_tab(
     insights: &DayInsights,
     coverage: &[CoverageView],
@@ -1222,6 +1285,7 @@ fn render_health_tab(
                         div class="cov-meta" { "prefix " (d.token_prefix) " · seq " (d.last_seq) }
                     }
                 }
+                (render_backup_status(load_backup_marker().as_ref(), now_ms))
             }
 
             section class="card" {
@@ -2121,5 +2185,30 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn backup_marker_parsing_and_freshness_rendering() {
+        let now_ms = 1_796_083_200_000i64;
+        let fresh_marker = super::parse_backup_marker_str(
+            r#"{"timestamp_utc_ms":1796076000000,"mode":"verify","verified":true}"#,
+        )
+        .expect("valid backup marker json");
+        let fresh_html = super::render_backup_status(Some(&fresh_marker), now_ms).into_string();
+        assert!(fresh_html.contains("Last backup"));
+        assert!(fresh_html.contains("pill-teal"));
+        assert!(fresh_html.contains("2h ago"));
+        assert!(fresh_html.contains("mode verify"));
+        assert!(fresh_html.contains("verified"));
+
+        let stale_marker = super::parse_backup_marker_str(
+            r#"{"timestamp_utc_ms":1795900000000,"mode":"daily","verified":false}"#,
+        )
+        .expect("valid stale backup marker json");
+        let stale_html = super::render_backup_status(Some(&stale_marker), now_ms).into_string();
+        assert!(stale_html.contains("pill-amber"));
+
+        let missing_html = super::render_backup_status(None, now_ms).into_string();
+        assert!(missing_html.contains("no marker"));
     }
 }

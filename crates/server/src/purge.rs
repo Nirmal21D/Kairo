@@ -219,6 +219,12 @@ pub async fn purge_app(
         rollups::rebuild_rollups(pool).await?;
     }
 
+    // Reclaim freed B-tree pages and truncate WAL so purged strings do not linger on disk.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+        .execute(pool)
+        .await?;
+    sqlx::query("VACUUM;").execute(pool).await?;
+
     Ok(report)
 }
 

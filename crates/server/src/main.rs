@@ -114,6 +114,21 @@ enum Command {
         /// Show exact counts of what would change without modifying the database.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Confirm destructive write (required unless --dry-run is set).
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
+    /// Prune raw system_sample events older than N days while preserving rollups.
+    Prune {
+        /// Retention window in days; system_sample events older than this are pruned.
+        #[arg(long, default_value_t = 30)]
+        older_than_days: i64,
+        /// Show counts of what would be pruned without modifying the database.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Confirm destructive prune (required unless --dry-run is set).
+        #[arg(long, default_value_t = false)]
+        yes: bool,
     },
     /// View or update persisted doomscroll rules (feed packages and threshold).
     Doomscroll {
@@ -359,7 +374,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             exe,
             delete,
             dry_run,
+            yes,
         }) => {
+            if !dry_run && !yes {
+                return Err(
+                    "Refusing to modify database without --yes (run with --dry-run first to inspect affected rows)."
+                        .into(),
+                );
+            }
             let mode = if delete {
                 purge::PurgeMode::Delete
             } else {
@@ -393,6 +415,37 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "Note: Existing backups/snapshots (such as restic archives or telemetry-snapshot.db copies) still contain unpurged copies of '{}' until pruned or recreated.",
                 rep.target_exe
             );
+        }
+        Some(Command::Prune {
+            older_than_days,
+            dry_run,
+            yes,
+        }) => {
+            if !dry_run && !yes {
+                return Err(
+                    "Refusing to prune without --yes (run with --dry-run first to inspect affected rows)."
+                        .into(),
+                );
+            }
+            let pool = if dry_run {
+                db::open_readonly_pool(&cli.db_path).await?
+            } else {
+                db::open_pool(&cli.db_path).await?
+            };
+            let rep = rollups::prune_old_system_samples(&pool, older_than_days, dry_run).await?;
+            let label = if rep.dry_run {
+                "DRY RUN (would prune)"
+            } else {
+                "Pruned"
+            };
+            println!(
+                "{label} system_sample events older than {} days (cutoff_utc_ms={}):",
+                rep.older_than_days, rep.cutoff_utc_ms
+            );
+            println!("  matching events:       {}", rep.matching_events);
+            println!("  deleted events:        {}", rep.deleted_events);
+            println!("  deleted raw_events:    {}", rep.deleted_raw_events);
+            println!("  rollup rows preserved: {}", rep.rollup_rows_preserved);
         }
         Some(Command::Doomscroll { action }) => match action {
             DoomscrollAction::Get => {
@@ -707,12 +760,20 @@ async fn run_server(
         Err(err) => return Err(err.into()),
     };
 
+    let rollup_handle = rollups::spawn_periodic_rollups(pool.clone(), shutdown_rx.clone());
+
     let app = build_router(pool);
     tracing::info!(%addr, "listening");
 
     serve_until_shutdown(listener, app, shutdown_rx.clone(), Duration::from_secs(2)).await?;
 
     let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(2), rollup_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("periodic rollup task did not stop within 2s; exiting anyway");
+    }
     if let Some(handle) = poller_handle {
         if tokio::time::timeout(Duration::from_secs(2), handle).await.is_err() {
             tracing::warn!("ListenBrainz poller did not stop within 2s; exiting anyway");

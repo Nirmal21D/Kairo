@@ -170,6 +170,9 @@ fn validate_metadata_allowlist(
             "input_active_secs",
             "audio_active",
             "mic_active",
+            "domain",
+            "workspace",
+            "audio_app",
         ],
         "system_sample" => &[
             "cpu_pct",
@@ -178,7 +181,12 @@ fn validate_metadata_allowlist(
             "disk_read_kb_s",
             "disk_write_kb_s",
             "temp_c",
+            "gpu_pct",
+            "gpu_temp_c",
             "slowdown",
+            "slowdown_reason",
+            "docked",
+            "audio_app",
             "top_processes",
             "agent_cpu_pct",
             "agent_ram_mb",
@@ -202,7 +210,26 @@ fn validate_metadata_allowlist(
         "usage_checkpoint" => &["events_emitted", "sessions_emitted", "trigger"],
         "steps" => &["origin_package", "granularity"],
         "notification_summary" => &["package", "app", "count"],
-        "battery_sample" => &["battery_pct", "is_charging", "charge_source"],
+        "battery_sample" => &[
+            "battery_pct",
+            "is_charging",
+            "charge_source",
+            "dnd_active",
+            "ringer_mode",
+            "brightness_pct",
+            "bt_audio_connected",
+            "net_transport",
+        ],
+        "health_summary" => &[
+            "distance_m",
+            "active_kcal",
+            "exercise_mins",
+            "exercise_type",
+            "hc_sleep_mins",
+            "origin_package",
+        ],
+        "calendar_block" => &["title", "response_status", "is_all_day", "calendar_id"],
+        "code_activity" => &["provider", "commits", "prs_opened", "prs_merged", "repos_count"],
         "listen" => &[
             "track_name",
             "artist_name",
@@ -281,8 +308,75 @@ fn validate_metadata_allowlist(
                     ));
                 }
             }
+            if let Some(domain_val) = metadata.get("domain") {
+                let d = domain_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: app_focus.domain must be a string")
+                })?;
+                validate_hostname_only(seq, "metadata.domain", d)?;
+            }
+            if let Some(ws_val) = metadata.get("workspace") {
+                let ws = ws_val.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: app_focus.workspace must be a string")
+                })?;
+                validate_basename_only(seq, "metadata.workspace", ws)?;
+            }
+            if let Some(audio_val) = metadata.get("audio_app") {
+                let a = audio_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("event seq {seq}: app_focus.audio_app must be a non-empty string")
+                    })?;
+                validate_name_no_path_or_url(seq, "metadata.audio_app", a)?;
+            }
         }
         "system_sample" => {
+            if let Some(v) = metadata.get("gpu_pct") {
+                let pct = v.as_f64().ok_or_else(|| {
+                    format!("event seq {seq}: system_sample.gpu_pct must be numeric")
+                })?;
+                if !(0.0..=100.0).contains(&pct) {
+                    return Err(format!(
+                        "event seq {seq}: system_sample.gpu_pct ({pct}) out of range 0..=100"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("gpu_temp_c") {
+                let temp = v.as_f64().ok_or_else(|| {
+                    format!("event seq {seq}: system_sample.gpu_temp_c must be numeric")
+                })?;
+                if !(-40.0..=150.0).contains(&temp) {
+                    return Err(format!(
+                        "event seq {seq}: system_sample.gpu_temp_c ({temp}) out of range"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("slowdown_reason") {
+                let reason = v.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: system_sample.slowdown_reason must be a string")
+                })?;
+                if !matches!(reason, "cpu" | "ram" | "disk" | "temp" | "gpu") {
+                    return Err(format!(
+                        "event seq {seq}: invalid system_sample.slowdown_reason '{reason}'"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("docked")
+                && v.as_bool().is_none()
+            {
+                return Err(format!("event seq {seq}: system_sample.docked must be a boolean"));
+            }
+            if let Some(v) = metadata.get("audio_app") {
+                let a = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("event seq {seq}: system_sample.audio_app must be a non-empty string")
+                    })?;
+                validate_name_no_path_or_url(seq, "metadata.audio_app", a)?;
+            }
             if let Some(procs_val) = metadata.get("top_processes") {
                 let procs = procs_val.as_array().ok_or_else(|| {
                     format!("event seq {seq}: top_processes must be an array")
@@ -477,6 +571,113 @@ fn validate_metadata_allowlist(
                     ));
                 }
             }
+            for bool_key in ["dnd_active", "bt_audio_connected"] {
+                if let Some(v) = metadata.get(bool_key)
+                    && v.as_bool().is_none()
+                {
+                    return Err(format!(
+                        "event seq {seq}: battery_sample.{bool_key} must be a boolean"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("ringer_mode") {
+                let mode = v.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: battery_sample.ringer_mode must be a string")
+                })?;
+                if !matches!(mode, "normal" | "vibrate" | "silent") {
+                    return Err(format!(
+                        "event seq {seq}: invalid battery_sample.ringer_mode '{mode}'"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("brightness_pct") {
+                let pct = v.as_u64().ok_or_else(|| {
+                    format!("event seq {seq}: battery_sample.brightness_pct must be an integer 0..=100")
+                })?;
+                if pct > 100 {
+                    return Err(format!(
+                        "event seq {seq}: battery_sample.brightness_pct ({pct}) out of range 0..=100"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("net_transport") {
+                let tr = v.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: battery_sample.net_transport must be a string")
+                })?;
+                if !matches!(tr, "wifi" | "cellular" | "offline") {
+                    return Err(format!(
+                        "event seq {seq}: invalid battery_sample.net_transport '{tr}'"
+                    ));
+                }
+            }
+        }
+        "health_summary" => {
+            for num_key in ["distance_m", "active_kcal", "exercise_mins", "hc_sleep_mins"] {
+                if let Some(v) = metadata.get(num_key) {
+                    let val = v.as_f64().ok_or_else(|| {
+                        format!("event seq {seq}: health_summary.{num_key} must be numeric")
+                    })?;
+                    if val < 0.0 || !val.is_finite() {
+                        return Err(format!(
+                            "event seq {seq}: health_summary.{num_key} must be non-negative"
+                        ));
+                    }
+                }
+            }
+            for str_key in ["exercise_type", "origin_package"] {
+                if let Some(v) = metadata.get(str_key) {
+                    let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        format!("event seq {seq}: health_summary.{str_key} must be a non-empty string")
+                    })?;
+                    validate_name_no_path_or_url(seq, str_key, s)?;
+                }
+            }
+        }
+        "calendar_block" => {
+            if let Some(v) = metadata.get("title") {
+                let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    format!("event seq {seq}: calendar_block.title must be a non-empty string")
+                })?;
+                validate_name_no_path_or_url(seq, "calendar_block.title", s)?;
+            }
+            if let Some(v) = metadata.get("response_status") {
+                let st = v.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: calendar_block.response_status must be a string")
+                })?;
+                if !matches!(st, "accepted" | "tentative" | "needs_action" | "declined") {
+                    return Err(format!(
+                        "event seq {seq}: invalid calendar_block.response_status '{st}'"
+                    ));
+                }
+            }
+            if let Some(v) = metadata.get("is_all_day")
+                && v.as_bool().is_none()
+            {
+                return Err(format!(
+                    "event seq {seq}: calendar_block.is_all_day must be a boolean"
+                ));
+            }
+        }
+        "code_activity" => {
+            if let Some(v) = metadata.get("provider") {
+                let p = v.as_str().ok_or_else(|| {
+                    format!("event seq {seq}: code_activity.provider must be a string")
+                })?;
+                if p != "github" {
+                    return Err(format!(
+                        "event seq {seq}: unsupported code_activity.provider '{p}'"
+                    ));
+                }
+            }
+            for cnt_key in ["commits", "prs_opened", "prs_merged", "repos_count"] {
+                if let Some(v) = metadata.get(cnt_key)
+                    && v.as_u64().is_none()
+                {
+                    return Err(format!(
+                        "event seq {seq}: code_activity.{cnt_key} must be a non-negative integer"
+                    ));
+                }
+            }
         }
         _ => {}
     }
@@ -488,6 +689,43 @@ fn validate_name_no_path_or_url(seq: i64, field: &str, value: &str) -> Result<()
     if value.contains('\\') || value.contains('/') || value.contains("://") {
         return Err(format!(
             "event seq {seq}: {field} must be a bare executable/package name, not a path or URL"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hostname_only(seq: i64, field: &str, raw: &str) -> Result<(), String> {
+    let host = raw.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || host.contains("://")
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains('?')
+        || host.contains('=')
+        || host.contains('&')
+        || host.contains('#')
+        || host.contains(':')
+        || host.chars().any(char::is_whitespace)
+        || (!host.contains('.') && !host.eq_ignore_ascii_case("localhost"))
+    {
+        return Err(format!(
+            "event seq {seq}: {field} must be a hostname only (no scheme, path, query, or whitespace)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_basename_only(seq: i64, field: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+    {
+        return Err(format!(
+            "event seq {seq}: {field} must be a single folder basename without path separators"
         ));
     }
     Ok(())
@@ -811,6 +1049,12 @@ mod tests {
                 kind: "system_sample".to_owned(),
                 metadata: serde_json::json!({
                     "cpu_pct": 14.5,
+                    "gpu_pct": 33.0,
+                    "gpu_temp_c": 61.5,
+                    "slowdown": true,
+                    "slowdown_reason": "ram",
+                    "docked": true,
+                    "audio_app": "spotify.exe",
                     "net_rx_kb_s": 210.4,
                     "net_tx_kb_s": 18.2,
                     "battery_pct": 88,
@@ -822,6 +1066,117 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // Phase 2 allow-list checks: domain/workspace, phone context, health/calendar/code.
+        assert!(
+            IngestEvent {
+                source: "laptop".to_owned(),
+                kind: "app_focus".to_owned(),
+                metadata: serde_json::json!({
+                    "app": "brave.exe",
+                    "domain": "github.com",
+                    "workspace": "Personal Pro",
+                    "audio_app": "spotify.exe"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "laptop".to_owned(),
+                kind: "app_focus".to_owned(),
+                metadata: serde_json::json!({"app": "brave.exe", "domain": "https://github.com/a?b=1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            IngestEvent {
+                source: "laptop".to_owned(),
+                kind: "app_focus".to_owned(),
+                metadata: serde_json::json!({"app": "Code.exe", "workspace": "C:\\Users\\nirma\\repo"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "battery_sample".to_owned(),
+                metadata: serde_json::json!({
+                    "battery_pct": 75,
+                    "dnd_active": true,
+                    "ringer_mode": "silent",
+                    "brightness_pct": 40,
+                    "bt_audio_connected": true,
+                    "net_transport": "wifi"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "phone".to_owned(),
+                kind: "health_summary".to_owned(),
+                metadata: serde_json::json!({
+                    "distance_m": 2400.0,
+                    "active_kcal": 180.5,
+                    "exercise_mins": 30,
+                    "exercise_type": "running",
+                    "hc_sleep_mins": 420
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "calendar".to_owned(),
+                kind: "calendar_block".to_owned(),
+                metadata: serde_json::json!({"title": "busy", "response_status": "accepted", "is_all_day": false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..base.clone()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            IngestEvent {
+                source: "github".to_owned(),
+                kind: "code_activity".to_owned(),
+                metadata: serde_json::json!({"provider": "github", "commits": 4, "prs_opened": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 ..base
             }
             .validate()
