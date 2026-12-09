@@ -48,12 +48,12 @@ const BASE_CSS: &str = r#"
   --accent-bg: rgba(37, 99, 235, 0.10);
   --teal: #2563eb;
   --teal-bg: rgba(37, 99, 235, 0.10);
-  --indigo: #4f46e5;
-  --indigo-bg: rgba(79, 70, 229, 0.10);
+  --indigo: #111111;
+  --indigo-bg: rgba(17, 17, 17, 0.08);
   --sky: #2563eb;
   --sky-bg: rgba(37, 99, 235, 0.09);
-  --lavender: #7c3aed;
-  --lavender-bg: rgba(124, 58, 237, 0.10);
+  --lavender: #3f3f46;
+  --lavender-bg: rgba(63, 63, 70, 0.10);
   --amber: #d97706;
   --amber-bg: rgba(245, 158, 11, 0.12);
   --coral: #dc2626;
@@ -223,9 +223,9 @@ input[type="date"] {
   border: 1px solid var(--border);
 }
 .pill-teal { background: var(--teal-bg); color: var(--accent); border-color: rgba(37, 99, 235, 0.22); }
-.pill-indigo { background: var(--indigo-bg); color: var(--indigo); border-color: rgba(79, 70, 229, 0.22); }
+.pill-indigo { background: var(--indigo-bg); color: var(--text); border-color: var(--border); }
 .pill-sky { background: var(--sky-bg); color: var(--accent); border-color: rgba(37, 99, 235, 0.22); }
-.pill-lavender { background: var(--lavender-bg); color: var(--lavender); border-color: rgba(124, 58, 237, 0.22); }
+.pill-lavender { background: var(--lavender-bg); color: var(--lavender); border-color: var(--border); }
 .pill-amber { background: var(--amber-bg); color: var(--amber); border-color: rgba(217, 119, 6, 0.25); }
 .pill-coral { background: var(--coral-bg); color: var(--coral); border-color: rgba(220, 38, 38, 0.25); }
 
@@ -1071,7 +1071,7 @@ fn render_overview_tab(
                 }
                 div class="kpi-mid" {
                     div class="kpi-value" { (format_duration(insights.phone_screen_secs * 1000)) }
-                    (charts::render_7d_bars_svg(&phone_series, &trend_labels, "#b794f4", "#322949"))
+                    (charts::render_7d_bars_svg(&phone_series, &trend_labels, "#111111", "#e4e4e7"))
                 }
                 div class="kpi-sub" {
                     (insights.phone_notifications) " notification(s)"
@@ -1096,7 +1096,7 @@ fn render_overview_tab(
                     div class="kpi-value" {
                         @if day_sleep > 0 { (format_duration(day_sleep * 1000)) } @else { "—" }
                     }
-                    (charts::render_7d_bars_svg(&sleep_series, &trend_labels, "#818cf8", "#252b4a"))
+                    (charts::render_7d_bars_svg(&sleep_series, &trend_labels, "#2563eb", "#dbeafe"))
                 }
                 div class="kpi-sub" {
                     @if let Some((s, e, _, _)) = &insights.sleep_window {

@@ -142,7 +142,7 @@ pub fn render_category_donut(
     center_secondary: &str,
 ) -> Markup {
     let total: i64 = categories.iter().map(|(_, s)| *s).sum();
-    let palette = ["#5eead4", "#7dd3fc", "#b794f4", "#f6ad55", "#94a3b8", "#64748b"];
+    let palette = ["#2563eb", "#111111", "#52525b", "#0ea5e9", "#94a3b8", "#d4d4d8"];
     let r = 42.0f64;
     let c = 2.0 * std::f64::consts::PI * r;
     let mut offset = 0.0f64;
@@ -236,10 +236,10 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                     span class="muted-inline" { "Rest, Laptop, Phone & Music aligned (" (insights.day) ")" }
                 }
                 div class="swim-legend" {
-                    span class="leg-item" { span class="legend-dot" style="background:#4f46e5" {} "Rest/Sleep" }
+                    span class="leg-item" { span class="legend-dot" style="background:#111111" {} "Rest/Sleep" }
                     span class="leg-item" { span class="legend-dot" style="background:#2563eb" {} "Dev" }
                     span class="leg-item" { span class="legend-dot" style="background:#0284c7" {} "Browser" }
-                    span class="leg-item" { span class="legend-dot" style="background:#7c3aed" {} "Phone" }
+                    span class="leg-item" { span class="legend-dot" style="background:#52525b" {} "Phone" }
                     span class="leg-item" { span class="legend-dot" style="background:#d97706" {} "Doomscroll/Media" }
                 }
             }
@@ -278,9 +278,9 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                         @let is_doom = blk.lane == SwimLane::Phone
                             && doom_packages.iter().any(|p| blk.label.to_ascii_lowercase().contains(p));
                         @let fill = match blk.lane {
-                            SwimLane::Rest => if blk.category == "Sleep" { "#4f46e5" } else { "#71717a" },
+                            SwimLane::Rest => if blk.category == "Sleep" { "#111111" } else { "#a1a1aa" },
                             SwimLane::Laptop => color_for_category(&blk.category, "#2563eb"),
-                            SwimLane::Phone => if is_doom { "#d97706" } else { "#7c3aed" },
+                            SwimLane::Phone => if is_doom { "#d97706" } else { "#52525b" },
                             SwimLane::Calendar => "#10b981",
                         };
                         @let opacity = if blk.lane == SwimLane::Rest && blk.category != "Sleep" { "0.35" } else { "0.92" };
@@ -322,7 +322,7 @@ fn color_for_category<'a>(cat: &str, fallback: &'a str) -> &'a str {
         "Dev" => "#5eead4",
         "Browser" => "#7dd3fc",
         "Comms" => "#f6ad55",
-        "Media" => "#b794f4",
+        "Media" => "#0ea5e9",
         "Private" => "#64748b",
         "Other" => "#94a3b8",
         _ => fallback,
