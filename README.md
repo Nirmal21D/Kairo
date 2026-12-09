@@ -1,126 +1,171 @@
 <p align="center">
-  <img src="android/app/src/main/res/drawable-nodpi/kairo_icon_preview.png" alt="Kairo circuit mark using 回路 kanji" width="144">
+  <img src="android/app/src/main/res/drawable-nodpi/kairo_icon_preview.png" alt="Kairo logo: 回路 inside a circuit ring" width="156">
 </p>
 
-# Kairo
+<h1 align="center">Kairo</h1>
 
-**A private, self-hosted hub for understanding your day across devices.**
+<p align="center"><strong>Your day, connected across the devices you own.</strong><br>
+A private, self-hosted activity hub for Android and Windows, built to grow to Linux.</p>
 
-Kairo brings together activity from a Windows laptop and Android phone in one timeline and dashboard. The collectors and server are written in Rust and Kotlin; data is stored in SQLite and served on your private Tailscale network.
+<p align="center">
+  <sub>回路 (kairo) · “circuit” · signals from your devices, brought together in one place</sub>
+</p>
 
-> Kairo (回路) means “circuit” in Japanese: a fitting name for the signals that flow between your devices.
+---
 
 ## At a glance
 
-| | |
-|---|---|
-| **Collectors** | Windows laptop agent and native Android companion |
-| **Server** | Rust, Axum, SQLite in WAL mode |
-| **Dashboard** | Server-rendered Maud, htmx, and local charts |
-| **Network** | Private Tailscale access; loopback is the server default |
-| **Storage** | Local SQLite database with encrypted Restic backup support |
+| **Collect** | **Understand** | **Keep control** |
+|:---:|:---:|:---:|
+| Android + Windows | Timeline, coverage, health, focus | Local database + encrypted backups |
 
-## Privacy by design
+Kairo collects selected device activity, stores it in a SQLite database you control, and presents it in a web dashboard. The project includes a Rust server, a Windows laptop agent, and a native Android app.
 
-Kairo is designed to keep personal activity on infrastructure you control. It does not record keystrokes, window titles, file contents, notification text, browser history, or audio. Optional ListenBrainz, GitHub, and Calendar connectors contact their respective services to import activity you choose to include.
+> **Current setup:** Kairo needs a computer running the server and a private network connection through Tailscale. Setup still involves manual steps; guided setup and simpler device pairing are planned in [future.md](future.md).
 
-| Source | Collected | Not collected |
-|---|---|---|
-| **Windows** | Foreground executable names, session timing, idle/lifecycle state, and system health samples | Keystrokes, window titles, file paths, or screen contents |
-| **Android** | App usage summaries, screen state, package-level notification interruption counts, battery, and permitted Health Connect summaries | Notification contents, message text, or audio |
-| **Connectors** | Music, coding, and calendar activity enabled in server configuration | Credentials are not stored in the repository |
-
-Privacy controls let you hide an app name or omit that app from collection. Phone device tokens are stored using Android Keystore encryption; the server stores token hashes. Review [Android collector setup](docs/android-collector.md) before enabling permissions.
-
-## What it does
-
-- **Cross-device timeline:** laptop and phone sessions, screen state, system events, and connector activity.
-- **Coverage explanations:** see when data was observed, pending, paused, or missing.
-- **Health and rhythm views:** system signals, Health Connect summaries, and clearly labeled sleep estimates.
-- **Focus and feed-stretch insights:** configurable calculations over collected events; these are indicators, not diagnoses.
-- **Privacy controls:** per-app private or omit rules, plus a guarded history purge command.
-- **Resilient syncing:** local queues on collectors, deduplication, and retryable uploads.
-- **Backups:** WAL-safe SQLite snapshots, encrypted with Restic, with a restore-verification workflow.
-
-## Architecture
+## How Kairo fits together
 
 ```mermaid
 flowchart LR
-    W[Windows agent] -->|queued events| S[Kairo server]
-    A[Android app] -->|queued events| S
-    C[Optional connectors] -->|selected activity| S
-    S --> D[(SQLite WAL database)]
-    D --> E[Coverage and analytics]
-    E --> U[Web dashboard and JSON API]
-    D --> B[Encrypted Restic backups]
+  subgraph Devices[Your devices]
+    PC[Windows agent] --> PQ[Local upload queue]
+    Phone[Android app] --> AQ[Encrypted local queue]
+  end
+  subgraph Hub[Your private Kairo hub]
+    API[Rust server and API] --> DB[(SQLite database)]
+    DB --> Analytics[Coverage and analytics]
+    Analytics --> Dashboard[Web dashboard]
+    Connectors[Optional connectors] --> DB
+    DB --> Backup[Encrypted Restic backup]
+  end
+  PQ -->|Tailscale| API
+  AQ -->|Tailscale| API
 ```
 
-The server validates event metadata before storing it. Raw uploads and normalized timeline events are kept separately; coverage and rollups are derived data that can be rebuilt.
+Collectors queue events locally and retry uploads when the hub is reachable. The server validates incoming event metadata, stores raw uploads separately from normalized timeline events, and derives coverage and rollups from that data.
 
-## Project layout
+## What you can do with it
 
-```text
-crates/core/       Shared event types, validation, and logging
-crates/server/     HTTP API, database, connectors, analytics, dashboard
-crates/agent/      Windows collector and local upload queue
-android/           Kotlin app, Room queue, WorkManager, Health Connect
-extensions/        Optional browser domain hint
-scripts/           Windows deployment and backup helpers
-docs/              Setup, privacy, operations, and recovery guides
-BACKLOG.md         Deferred work and future capabilities
-DECISIONS.md       Architecture and deployment decisions
+| View | What it shows |
+|---|---|
+| **Overview** | Daily activity, trends, focus blocks, app breakdowns, and device coverage |
+| **Timeline** | A chronological stream of events from connected devices and optional services |
+| **Health** | Collection status, system signals, coverage gaps, and health summaries you permit |
+| **Settings** | Doomscroll rules, thresholds, and dashboard controls |
+
+The Android app has **Today**, **Privacy**, and **Settings** screens. It can collect usage summaries, screen state, battery, Health Connect steps, and optional health summaries. The Windows agent records foreground executable names, active/idle sessions, lifecycle events, and selected system metrics. Optional ListenBrainz, GitHub, Calendar, and browser-domain integrations add activity only when configured.
+
+## Privacy model
+
+Kairo is built for personal data, so collection is narrow and visible.
+
+| Data | Collected | Kairo does not collect |
+|---|---|---|
+| **Windows activity** | Foreground executable name and session timing | Keystrokes, window titles, file contents, file paths, or screen images |
+| **Android activity** | App usage summaries, screen state, and package-level notification interruption counts | Notification text, message contents, or screenshots |
+| **Health and system** | Battery, system health samples, and Health Connect data you grant | Audio recordings or health data without permission |
+| **Optional browser hint** | Active tab hostname when you install and enable the extension | URL paths, query strings, or incognito tabs |
+
+The laptop agent can record **audio-active and microphone-in-use status flags**; it never records audio. Per-app privacy rules can replace an app name with “private” or omit that app. Phone credentials are encrypted with Android Keystore; the server stores device-token hashes. Optional service connectors contact the services you configure to import their data.
+
+## Setup today
+
+Kairo is still in development. The current setup is aimed at the project owner and requires a server host, Tailscale on the devices, and manual device configuration. It is not yet a one-click setup for nontechnical users.
+
+```mermaid
+flowchart TD
+  Host[Choose a computer to run the Kairo server] --> Net[Install and sign in to Tailscale]
+  Net --> Server[Configure and start the server]
+  Server --> Laptop[Install and configure the Windows agent]
+  Server --> Phone[Install Kairo APK, connect to Tailscale, grant permissions]
+  Laptop --> Check[Check sync and coverage in Kairo]
+  Phone --> Check
 ```
 
-## Build and verify
+Use the detailed guides for the current workflow:
 
-### Rust workspace
+- [Windows server and laptop agent](docs/windows-agent.md)
+- [Android collector](docs/android-collector.md)
+- [Backup and restore](docs/backup-and-restore.md)
 
-Install the Rust stable toolchain and build/test the workspace:
+For development builds, see [Build from source](#build-from-source). Don’t put device tokens or service credentials in source files, screenshots, issues, or chat transcripts.
+
+## Platform status
+
+| Platform | Status | Notes |
+|---|---|---|
+| **Windows laptop agent** | Implemented | Runs in the logged-in user session to observe foreground activity |
+| **Android app** | Implemented | Native Kotlin app; permissions and Health Connect access are user-controlled |
+| **Linux server** | Planned next | First test target is an Omarchy/Arch Linux host; migration checks remain |
+| **Linux laptop agent** | Future work | System metrics are reusable; desktop activity needs Linux-specific support |
+| **macOS and iPhone** | Not planned for the current phase | No test hardware is available; future work would need a maintainer and real-device validation |
+
+Linux support has two distinct parts: running the server and collecting desktop activity. The server is the simpler first step. Active-window tracking on Linux desktops—especially Wayland—needs per-compositor support, so Kairo should report exactly which collection features work on each tested desktop.
+
+| **Working today** | **Next up** | **Later, if it proves useful** |
+|---|---|---|
+| Windows + Android collection, personal hub, dashboard | Guided setup, QR pairing, safer release packaging, Linux server | Linux desktop agent, hosted option, new integrations and local-model analytics |
+
+## Build from source
+
+### Rust server and Windows agent
+
+Install the Rust stable toolchain, then run from the repository root:
 
 ```powershell
-cargo test --workspace
 cargo build --release --workspace
+cargo test --workspace
 ```
 
 ### Android app
 
-Use JDK 17 and an Android SDK with the versions configured by the Gradle project:
+Use JDK 17 and an Android SDK configured for this project:
 
 ```powershell
 $env:JAVA_HOME = "<path-to-jdk-17>"
-gradle -p android :app:testDebugUnitTest :app:assembleRelease
+gradle -p android :app:assembleRelease
 ```
 
-The release APK is written to `android/app/build/outputs/apk/release/app-release.apk`.
+The release APK is created at `android/app/build/outputs/apk/release/app-release.apk`. This development build is not a public distribution channel; a stable signing and update process is still needed for broader use.
 
-## Run locally
+### Run the server locally
 
-The server binds to loopback unless configured otherwise. Keep production access on your private tailnet; do not expose the dashboard directly to the public internet.
+The server binds to loopback by default. Keep a deployed dashboard on a trusted private network; do not expose it directly to the public internet.
 
 ```powershell
-# Run the server with a private env file and a local database.
 cargo run -p telemetry-server -- --db-path .\telemetry.db serve
-
-# Inspect coverage and create a consistent database snapshot.
 cargo run -p telemetry-server -- --db-path .\telemetry.db coverage --explain
 cargo run -p telemetry-server -- --db-path .\telemetry.db backup --out .\snapshot.db
 cargo run -p telemetry-server -- --db-path .\snapshot.db verify
 ```
 
-Device provisioning prints a bearer token once. Store it directly in the intended secure location; do not paste it into source files, issue trackers, or chat transcripts. See the [Windows deployment guide](docs/windows-agent.md) and [Android setup guide](docs/android-collector.md) for complete setup steps.
+Provisioning a device prints its bearer token once. Store it directly in the intended secure location. Never commit it or paste it into logs or transcripts.
 
-## Operations and current limitations
+## Data durability and current limits
 
-- The web dashboard is intended for a trusted private tailnet. Decide whether additional API authentication is needed if the tailnet is shared.
-- Daily encrypted backups and weekly restore verification can be scheduled on Windows. A repository on the same drive protects against some database failures, but not loss of that drive; use a separate backup destination for disaster recovery.
-- Raw high-frequency laptop samples are retained for 30 days by the guarded manual pruning command. Automatic pruning is not enabled.
-- Sleep, focus, and correlation metrics are estimates based on device signals; use their assumptions and confidence as context.
-- Linux server migration is planned and requires checking full-disk encryption, secret-file permissions, and an external-drive restore first.
+- The Windows backup uses a WAL-safe SQLite snapshot, Restic encryption, and a tested restore. The configured repository is on the same C: drive as the database, so it does not protect against losing that drive.
+- High-frequency laptop samples have a guarded manual pruning command. Automatic pruning is not enabled.
+- Sleep and focus measures are estimates inferred from device events, not medical or diagnostic data.
+- The dashboard is currently intended for a trusted private tailnet. Authentication requirements if a tailnet is shared still need a decision.
+- The planned Linux migration needs full-disk encryption, restricted file permissions, and a tested external-drive restore before it holds production data.
 
-## Documentation
+## Project map
 
-- [Windows agent and server](docs/windows-agent.md)
-- [Android collector](docs/android-collector.md)
-- [Backup and restore](docs/backup-and-restore.md)
-- [Architecture and deployment decisions](DECISIONS.md)
-- [Backlog](BACKLOG.md)
+```text
+crates/core/       Shared event types, validation, and logging
+crates/server/     API, SQLite database, connectors, analytics, dashboard
+crates/agent/      Windows collector and local upload queue
+android/           Kotlin app, Room queue, WorkManager, Health Connect
+extensions/        Optional browser domain hint
+scripts/           Windows deployment and backup helpers
+docs/              Setup, privacy, operations, recovery guides
+future.md          Prioritized product, platform, and operations roadmap
+DECISIONS.md       Architecture and deployment decisions
+```
+
+## Roadmap and documentation
+
+- [Future plans and remaining work](future.md)
+- [Architecture decisions and deployment checklist](DECISIONS.md)
+- [Current deferred backlog](BACKLOG.md)
+- [Windows guide](docs/windows-agent.md) · [Android guide](docs/android-collector.md) · [Backup guide](docs/backup-and-restore.md)

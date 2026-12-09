@@ -2,6 +2,8 @@
 
 Living backlog for work that is still deferred. Implemented capabilities are recorded separately so this file stays useful as a roadmap.
 
+The detailed, prioritized roadmap—including nontechnical setup, Linux support, operational work, and deferred credentials—is now in [future.md](future.md). Keep this file as the short feature backlog; update both when a roadmap item changes.
+
 ## Implemented
 - Android usage, screen-state, battery, Health Connect step, and extended health-summary collection.
 - GitHub and Calendar connectors, plus ListenBrainz music sync.
