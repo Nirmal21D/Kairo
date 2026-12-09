@@ -116,7 +116,7 @@ mod tests {
             let mut builder = Request::builder()
                 .method("POST")
                 .uri("/settings/doomscroll")
-                .header(header::HOST, "100.75.204.81:8080")
+                .header(header::HOST, "100.64.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
             if let Some(o) = origin {
                 builder = builder.header(header::ORIGIN, o);
@@ -147,8 +147,8 @@ mod tests {
         assert_eq!(r_null.status(), StatusCode::FORBIDDEN);
 
         let r_ok = send(
-            Some("http://100.75.204.81:8080"),
-            Some("http://100.75.204.81:8080/"),
+            Some("http://100.64.0.1:8080"),
+            Some("http://100.64.0.1:8080/"),
             Some("same-origin"),
         )
         .await
@@ -179,7 +179,7 @@ mod tests {
         let evil = Request::builder()
             .method("POST")
             .uri("/sleep/override")
-            .header(header::HOST, "100.75.204.81:8080")
+            .header(header::HOST, "100.64.0.1:8080")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ORIGIN, "https://evil.example")
             .body(Body::from("block_key=idle:100:200&decision=confirmed"))
@@ -192,8 +192,8 @@ mod tests {
         let ok_req = Request::builder()
             .method("POST")
             .uri("/sleep/override")
-            .header(header::HOST, "100.75.204.81:8080")
-            .header(header::ORIGIN, "http://100.75.204.81:8080")
+            .header(header::HOST, "100.64.0.1:8080")
+            .header(header::ORIGIN, "http://100.64.0.1:8080")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(
                 "block_key=idle:100:200&decision=confirmed&day=2026-11-08",
@@ -266,8 +266,8 @@ mod tests {
         let confirm_idle = Request::builder()
             .method("POST")
             .uri("/sleep/override")
-            .header(header::HOST, "100.75.204.81:8080")
-            .header(header::ORIGIN, "http://100.75.204.81:8080")
+            .header(header::HOST, "100.64.0.1:8080")
+            .header(header::ORIGIN, "http://100.64.0.1:8080")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(format!(
                 "block_key={idle_key}&decision=confirmed&day={y_day}"

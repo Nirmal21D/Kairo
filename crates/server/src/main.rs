@@ -37,7 +37,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "telemetry-server", about = "Personal Telemetry Hub server")]
+#[command(name = "telemetry-server", about = "Kairo telemetry server")]
 struct Cli {
     /// Optional path to a KEY=VALUE env file (e.g. %LOCALAPPDATA%\PersonalTelemetryHub\server.env).
     /// Variables already set in the process environment take precedence.
@@ -916,8 +916,8 @@ mod tests {
         assert_eq!(parse_env_line("").unwrap(), None);
         assert_eq!(parse_env_line("  # comment ").unwrap(), None);
         assert_eq!(
-            parse_env_line("LISTENBRAINZ_USER=Nirmal21").unwrap(),
-            Some(("LISTENBRAINZ_USER".to_owned(), "Nirmal21".to_owned()))
+            parse_env_line("LISTENBRAINZ_USER=example_user").unwrap(),
+            Some(("LISTENBRAINZ_USER".to_owned(), "example_user".to_owned()))
         );
         assert_eq!(
             parse_env_line("LISTENBRAINZ_CONTACT=\"me@example.com\"").unwrap(),

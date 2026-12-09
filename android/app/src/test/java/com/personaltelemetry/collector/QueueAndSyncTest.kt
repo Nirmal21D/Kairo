@@ -64,11 +64,11 @@ class QueueAndSyncTest {
 
     @Test
     fun tailnetUrlValidatorPermitsOnlyCgnatAndTsNet() {
-        assertTrue(TailnetUrlValidator.validate("http://100.75.204.81:8080/").valid)
+        assertTrue(TailnetUrlValidator.validate("http://100.64.0.1:8080/").valid)
         assertTrue(TailnetUrlValidator.validate("https://inspiron.tail1234.ts.net").valid)
         assertFalse(TailnetUrlValidator.validate("http://192.168.1.50:8080").valid)
         assertFalse(TailnetUrlValidator.validate("https://example.com").valid)
-        assertFalse(TailnetUrlValidator.validate("ftp://100.75.204.81:8080").valid)
+        assertFalse(TailnetUrlValidator.validate("ftp://100.64.0.1:8080").valid)
     }
 
     @Test

@@ -34,7 +34,7 @@ restic version
 
 ### Initialize a local test repository & back up a snapshot
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 New-Item -ItemType Directory -Force -Path ".\backup-staging", ".\restic-test-repo", ".\restore-test" | Out-Null
 
 # 1. Create a WAL-safe SQLite snapshot (note the printed event count!)
@@ -85,7 +85,7 @@ Once the server moves to the Inspiron (`/var/lib/telemetry-hub/telemetry.db`):
 
 ---
 
-## 3. Automated Daily Backup & Weekly Verify on Windows ([scripts/backup-windows.ps1](file:///c:/Nirmal/Personal%20Pro/scripts/backup-windows.ps1))
+## 3. Automated Daily Backup & Weekly Verify on Windows ([scripts/backup-windows.ps1](../scripts/backup-windows.ps1))
 
 > Do **not** register the scheduled tasks until you have chosen your `RESTIC_REPOSITORY` path (external drive or encrypted cloud-synced folder), initialized the repo, and verified the manual dry test below.
 
@@ -104,7 +104,7 @@ Remove-Variable pwSec, pw
 icacls "$dataDir\restic-password" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
 
 # 2. Configure repository destination (external drive e.g. E:\PersonalTelemetryHub-restic
-#    or cloud-synced folder e.g. C:\Users\nirma\OneDrive\PersonalTelemetryHub-restic)
+#    or cloud-synced folder e.g. C:\Users\your-name\OneDrive\Kairo-restic)
 $repoPath = Read-Host "Enter full RESTIC_REPOSITORY path"
 @"
 RESTIC_REPOSITORY=$repoPath
@@ -126,7 +126,7 @@ Remove-Item Env:RESTIC_REPOSITORY, Env:RESTIC_PASSWORD_FILE
 
 ### B. Test once manually before registering tasks
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 .\scripts\backup-windows.ps1
 .\scripts\backup-windows.ps1 -Verify
 ```
@@ -134,7 +134,7 @@ Logs rotate at 5 MB (keeping 3) at `%LOCALAPPDATA%\PersonalTelemetryHub\telemetr
 
 ### C. Register Daily Backup + Weekly Integrity Verify Tasks (Review Before Running)
 ```powershell
-$repoRoot   = "C:\Nirmal\Personal Pro"
+$repoRoot   = "C:\path\to\Kairo"
 $scriptPath = "$repoRoot\scripts\backup-windows.ps1"
 $dataDir    = "$env:LOCALAPPDATA\PersonalTelemetryHub"
 

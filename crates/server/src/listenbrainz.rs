@@ -56,7 +56,7 @@ impl ListenBrainzConfig {
     /// Descriptive User-Agent sent on every ListenBrainz API request.
     pub fn user_agent(&self) -> String {
         format!(
-            "PersonalTelemetryHub/{} (personal project; contact: {})",
+            "Kairo/{} (personal project; contact: {})",
             env!("CARGO_PKG_VERSION"),
             self.contact
         )
@@ -971,7 +971,7 @@ mod tests {
 
     fn test_config(api_url: String, token: &str) -> ListenBrainzConfig {
         ListenBrainzConfig {
-            username: "Nirmal21".to_owned(),
+            username: "example_user".to_owned(),
             token: token.to_owned(),
             contact: "test@example.invalid".to_owned(),
             api_url,
@@ -1040,7 +1040,7 @@ mod tests {
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(ua.starts_with("PersonalTelemetryHub/"));
+            assert!(ua.starts_with("Kairo/"));
             assert!(ua.contains("contact: test@example.invalid"));
             assert_eq!(
                 headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),

@@ -50,7 +50,7 @@ class PermissionsRationaleActivity : ComponentActivity() {
                     ) {
                         SurfaceCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                "How Personal Telemetry Uses Steps",
+                                "How Kairo Uses Steps",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(

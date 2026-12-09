@@ -185,7 +185,7 @@ class UsageReducerAndPrivacyTest {
     fun staleSyncWarningAndRetentionCalculationWorkCleanly() {
         val context: Context = ApplicationProvider.getApplicationContext()
         val settings = SettingsStore(context, testCipher)
-        settings.serverUrl = "http://100.75.204.81:8080"
+        settings.serverUrl = "http://100.64.0.1:8080"
         settings.setDeviceToken("pth_test")
 
         val t0 = 1_700_000_000_000L

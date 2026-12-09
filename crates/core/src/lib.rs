@@ -1,4 +1,4 @@
-//! Shared domain types, constants, and validation helpers for Personal Telemetry Hub.
+//! Shared domain types, constants, and validation helpers for Kairo.
 
 pub mod logging;
 
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Human-readable project name used across server views and logs.
-pub const PROJECT_NAME: &str = "Personal Telemetry Hub";
+pub const PROJECT_NAME: &str = "Kairo";
 
 /// Maximum HTTP request body size accepted by `POST /v1/ingest` (1 MiB).
 pub const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;

@@ -58,10 +58,10 @@ object BackgroundHealthEvaluator {
             warnings += "Battery mode is Optimized/Restricted. Set App info -> Battery -> Unrestricted so One UI doesn't suspend background workers."
         }
         if (standbyThrottled) {
-            warnings += "App Standby Bucket is $bucketLabel. Add Personal Telemetry to One UI 'Never auto sleeping apps'."
+            warnings += "App Standby Bucket is $bucketLabel. Add Kairo to One UI 'Never auto sleeping apps'."
         }
         if (dataSaverBlocking) {
-            warnings += "Data Saver is blocking background network access. Allow unrestricted data usage for Personal Telemetry."
+            warnings += "Data Saver is blocking background network access. Allow unrestricted data usage for Kairo."
         }
         if (input.powerSaveMode) {
             warnings += "Phone Power Saving mode is on, which can defer periodic background jobs."

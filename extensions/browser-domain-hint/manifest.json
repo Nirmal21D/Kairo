@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Personal Telemetry Domain Hint",
+  "name": "Kairo Domain Hint",
   "version": "0.1.0",
   "description": "Sends only the active tab hostname (never paths, queries, or incognito tabs) to local telemetry-agent.",
   "permissions": ["tabs"],

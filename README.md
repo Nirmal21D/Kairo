@@ -1,142 +1,126 @@
-# Personal Telemetry Hub
+<p align="center">
+  <img src="android/app/src/main/res/drawable-nodpi/kairo_icon_preview.png" alt="Kairo circuit mark using 回路 kanji" width="144">
+</p>
 
-A **privacy-first, self-hosted personal telemetry and daily rhythm hub** built in Rust (`axum` + `sqlx` SQLite WAL + server-rendered `maud`/`htmx` + inline SVGs) with native **Windows** (`telemetry-agent`) and **Android** (`Personal Telemetry`) collectors synced strictly over **Tailscale**.
+# Kairo
 
-No third-party cloud telemetry, no browser history scraping, no keystroke loggers, and no `NotificationListenerService`.
+**A private, self-hosted hub for understanding your day across devices.**
 
----
+Kairo brings together activity from a Windows laptop and Android phone in one timeline and dashboard. The collectors and server are written in Rust and Kotlin; data is stored in SQLite and served on your private Tailscale network.
+
+> Kairo (回路) means “circuit” in Japanese: a fitting name for the signals that flow between your devices.
+
+## At a glance
+
+| | |
+|---|---|
+| **Collectors** | Windows laptop agent and native Android companion |
+| **Server** | Rust, Axum, SQLite in WAL mode |
+| **Dashboard** | Server-rendered Maud, htmx, and local charts |
+| **Network** | Private Tailscale access; loopback is the server default |
+| **Storage** | Local SQLite database with encrypted Restic backup support |
+
+## Privacy by design
+
+Kairo is designed to keep personal activity on infrastructure you control. It does not record keystrokes, window titles, file contents, notification text, browser history, or audio. Optional ListenBrainz, GitHub, and Calendar connectors contact their respective services to import activity you choose to include.
+
+| Source | Collected | Not collected |
+|---|---|---|
+| **Windows** | Foreground executable names, session timing, idle/lifecycle state, and system health samples | Keystrokes, window titles, file paths, or screen contents |
+| **Android** | App usage summaries, screen state, package-level notification interruption counts, battery, and permitted Health Connect summaries | Notification contents, message text, or audio |
+| **Connectors** | Music, coding, and calendar activity enabled in server configuration | Credentials are not stored in the repository |
+
+Privacy controls let you hide an app name or omit that app from collection. Phone device tokens are stored using Android Keystore encryption; the server stores token hashes. Review [Android collector setup](docs/android-collector.md) before enabling permissions.
+
+## What it does
+
+- **Cross-device timeline:** laptop and phone sessions, screen state, system events, and connector activity.
+- **Coverage explanations:** see when data was observed, pending, paused, or missing.
+- **Health and rhythm views:** system signals, Health Connect summaries, and clearly labeled sleep estimates.
+- **Focus and feed-stretch insights:** configurable calculations over collected events; these are indicators, not diagnoses.
+- **Privacy controls:** per-app private or omit rules, plus a guarded history purge command.
+- **Resilient syncing:** local queues on collectors, deduplication, and retryable uploads.
+- **Backups:** WAL-safe SQLite snapshots, encrypted with Restic, with a restore-verification workflow.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Laptop["Windows Laptop (telemetry-agent)"]
-        W32["Win32 Activity & System<br/>(GetLastInputInfo, WM_POWERBROADCAST,<br/>WM_ENDSESSION, sysinfo, ConsentStore)"]
-        LQ["Local SQLite Queue<br/>(agent-buffer.db)"]
-        W32 --> LQ
-    end
-
-    subgraph Phone["Android Phone (Galaxy A33 · Kotlin)"]
-        US["UsageStatsManager + ScreenState<br/>(App Privacy Rules: Visible/Private/Omit)"]
-        HC["Health Connect<br/>(Idempotent Daily Steps)"]
-        RQ["Room DB Queue + Keystore AES-GCM<br/>(WorkManager Periodic + Boot/Open Sync)"]
-        US --> RQ
-        HC --> RQ
-    end
-
-    subgraph Hub["Telemetry Server (Rust Single Binary · Tailscale Only)"]
-        ING["POST /v1/ingest<br/>(SHA-256 Bearer Token + Schema Allow-List)"]
-        CONN["ListenBrainz · GitHub · Calendar<br/>(pollers + deduplication)"]
-        DB[("SQLite WAL<br/>raw_events + events<br/>coverage + rollups")]
-        AN["Derived Engines<br/>Coverage (--explain) · Sleep (Est.)<br/>Doomscroll · Cross-Signal Analytics"]
-        UI["Web Dashboard (Maud + htmx + SVG)<br/>& JSON API (/v1/*)"]
-
-        ING --> DB
-        CONN --> DB
-        DB --> AN --> UI
-    end
-
-    LQ -->|"Tailnet HTTPS/HTTP"| ING
-    RQ -->|"Tailnet HTTPS/HTTP"| ING
+    W[Windows agent] -->|queued events| S[Kairo server]
+    A[Android app] -->|queued events| S
+    C[Optional connectors] -->|selected activity| S
+    S --> D[(SQLite WAL database)]
+    D --> E[Coverage and analytics]
+    E --> U[Web dashboard and JSON API]
+    D --> B[Encrypted Restic backups]
 ```
 
----
+The server validates event metadata before storing it. Raw uploads and normalized timeline events are kept separately; coverage and rollups are derived data that can be rebuilt.
 
-## Core Capabilities
-
-### 1. Laptop Collector (`crates/agent`)
-- **Foreground App Sessions (`app_focus`):** Executable basename only (`Code.exe`, `brave.exe`, never window titles or file paths), flushed in `60s` chunks linked by `session_id`.
-- **Input & Idle Safety:** Active input seconds polled via Win32 `GetLastInputInfo` (zero keyboard/mouse hooks). Audio playback idle suppression is opt-in (`--suppress-idle-on-audio`, `false` by default) and capped (`--max-audio-idle-secs 1800`).
-- **System Telemetry (`system_sample`):** CPU%, RAM, Disk I/O, GPU/CPU temp, network KB/s, disk free %, battery/AC state, audio active bool, guarded `mic_in_use` bool (`ConsentStore` timestamp > boot + live running executable verification), top 5 process names, and self-overhead (`~0.03%` CPU).
-- **Clean Lifecycle Tracking:** Distinguishes sleep (`WM_POWERBROADCAST`), lock (`LockApp.exe`/`OpenInputDesktop`), shutdown/logoff (`WM_ENDSESSION`), pause files (`agent.pause`), and crash/unclean exits across reboots.
-- **Privacy Controls:** Live-reloaded `ignore-apps.txt` supporting `private` (`"(private)"`) or `omit` modes.
-
-### 2. Android Collector (`android/`)
-- **On-Device Daily Companion:** Light/dark Espresso Material 3 UI (`Today` | `Privacy` | `Settings`) computing today's screen time, top apps, notification count, and local feed-stretch alerts.
-- **Usage & Notification Counts:** Uses `UsageStatsManager` (`screen_session`, `screen_state`, `usage_checkpoint`) and `UsageEvents.Event.NOTIFICATION_INTERRUPTION` (`type = 12`) package counts only — **no `NotificationListenerService`**.
-- **Steps & Battery:** Reads Health Connect daily step totals (`StepsCollector`) with idempotent snapshot updates (`300 → 510 → 480`) and battery/charging samples (`BatteryCollector`).
-- **Security & Footprint:** Bearer token encrypted with **AndroidKeyStore AES-256-GCM**, `allowBackup="false"`, Tailscale IP/MagicDNS cleartext guardrails, tested Room `v1 → v2 → v3` migrations, and R8 release minification (**`3.03 MiB`** release APK).
-
-### 3. Hub Server & Analytics (`crates/server`)
-- **Strict Metadata Allow-List (`crates/core`):** Every pushed batch is validated before any database write, including laptop and phone events, steps and health summaries, calendar blocks, GitHub activity, and listens.
-- **Coverage Engine (`coverage.rs`):** Explains every second of each day (`observed`, `device asleep/off` / phone `standby`, `paused`, `agent not running`, `pending`, `missing`) via `/v1/coverage` and `telemetry-server coverage --explain`.
-- **Inferred Overnight Sleep (`sleep.rs`):** Estimates sleep stretches (`>= 3h`) where phone screen-off overlaps zero >60s phone or laptop activity (`GET /v1/sleep`).
-- **Doomscroll Watch (`doomscroll.rs`):** Flags continuous feed-app stretches (`>= 20m` configurable in web Settings or CLI; `<= 60s` bounce tolerance) with same-origin CSRF protection on `POST /settings/doomscroll` (`GET /v1/doomscroll`).
-- **Cross-Signal Analytics (`analytics.rs`):** Computes deep focus blocks (`>= 25m`), active laptop input ratio, phone pickups/alert rate, Music × Dev overlap, late-night (`22:00–02:00`) screen load vs sleep patterns, and 14-day personal baselines (`GET /v1/analytics`).
-- **Bento Dashboard:** Single-binary server-rendered **Maud + htmx + locally bundled uPlot/SVG** (`Overview` daily narrative and trends, 24h cross-device swimlane, focus and app breakdowns; `Timeline` event stream; `Health` coverage and system signals; `Settings`).
-
----
-
-## Measured Footprint (Windows + Galaxy A33)
-
-| Component | Measured Metric |
-| :--- | :--- |
-| **Laptop Agent (`telemetry-agent`)** | **0.029% avg CPU** (`0.17%` max), **14.5 MB avg RAM** (`31.0 MB` max) over a full 19.5h day (`3,618` samples) |
-| **Android Release APK (`app-release.apk`)** | **3.03 MiB** (`3,180,054` bytes) with R8 & resource shrinking enabled |
-| **Web Dashboard (`100.75.204.81:8080`)** | **~205–253 ms** SSR latency per view (`Overview`, `Timeline`, `Health`, `Settings`) on Tailnet |
-
----
-
-## Repository Layout
+## Project layout
 
 ```text
-.
-├── crates/
-│   ├── core/          # Shared event structs, strict allow-list validation, rotating file logger
-│   ├── server/        # Axum API, SQLite WAL migrations, music/GitHub/Calendar connectors, analytics, Maud UI
-│   └── agent/         # Windows telemetry agent (Win32 FFI, store-and-forward SQLite queue, uploader)
-├── android/           # Native Kotlin Jetpack Compose collector app (Room, WorkManager, Health Connect, R8)
-├── scripts/           # Windows update/deploy & WAL-safe restic backup/verify PowerShell scripts
-├── docs/              # Windows agent, Android collector, and backup/restore operational guides
-├── DECISIONS.md       # Living architecture decision log & pre-deployment hardening checklist
-└── BACKLOG.md         # Phased implementation roadmap
+crates/core/       Shared event types, validation, and logging
+crates/server/     HTTP API, database, connectors, analytics, dashboard
+crates/agent/      Windows collector and local upload queue
+android/           Kotlin app, Room queue, WorkManager, Health Connect
+extensions/        Optional browser domain hint
+scripts/           Windows deployment and backup helpers
+docs/              Setup, privacy, operations, and recovery guides
+BACKLOG.md         Deferred work and future capabilities
+DECISIONS.md       Architecture and deployment decisions
 ```
 
----
+## Build and verify
 
-## Quick Start & Common Commands
+### Rust workspace
 
-### Server & Device Setup
-```bash
-# Run tests across the Rust workspace
-cargo test --workspace
+Install the Rust stable toolchain and build/test the workspace:
 
-# Provision devices (prints plaintext pth_... bearer token once; only SHA-256 hash is stored)
-cargo run -p telemetry-server -- --db-path ./telemetry.db device add g15-windows --kind laptop
-cargo run -p telemetry-server -- --db-path ./telemetry.db device add a33-phone --kind phone
-
-# Run server bound to your Tailscale IP
-telemetry-server --env-file server.env serve
-```
-
-### Server Maintenance CLI
-```bash
-# Explain coverage gaps interval-by-interval
-telemetry-server --db-path telemetry.db coverage --explain --device a33-phone
-
-# Inspect or update doomscroll thresholds
-telemetry-server --db-path telemetry.db doomscroll get
-telemetry-server --db-path telemetry.db doomscroll set --threshold-mins 25
-
-# Redact or delete all history for a specific executable
-telemetry-server --db-path telemetry.db purge-app KeePassXC.exe --dry-run
-
-# Create & verify a WAL-safe SQLite snapshot
-telemetry-server --db-path telemetry.db backup --out ./snapshot.db
-telemetry-server --db-path ./snapshot.db verify
-```
-
-### Android Tests & Release Build
 ```powershell
-$env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\temurin-17"
-cd android
-gradle :app:testDebugUnitTest :app:assembleRelease
+cargo test --workspace
+cargo build --release --workspace
 ```
 
----
+### Android app
 
-## Detailed Documentation
-- [`DECISIONS.md`](DECISIONS.md) — Confirmed architecture, privacy rules, and before-deployment security checklist
-- [`docs/windows-agent.md`](docs/windows-agent.md) — Windows Task Scheduler setup, stop/pause files, and ignore lists
-- [`docs/android-collector.md`](docs/android-collector.md) — Permissions, One UI background settings, Health Connect, and Keystore security
-- [`docs/backup-and-restore.md`](docs/backup-and-restore.md) — Encrypted `restic` + `VACUUM INTO` backup and restore verification workflow
+Use JDK 17 and an Android SDK with the versions configured by the Gradle project:
+
+```powershell
+$env:JAVA_HOME = "<path-to-jdk-17>"
+gradle -p android :app:testDebugUnitTest :app:assembleRelease
+```
+
+The release APK is written to `android/app/build/outputs/apk/release/app-release.apk`.
+
+## Run locally
+
+The server binds to loopback unless configured otherwise. Keep production access on your private tailnet; do not expose the dashboard directly to the public internet.
+
+```powershell
+# Run the server with a private env file and a local database.
+cargo run -p telemetry-server -- --db-path .\telemetry.db serve
+
+# Inspect coverage and create a consistent database snapshot.
+cargo run -p telemetry-server -- --db-path .\telemetry.db coverage --explain
+cargo run -p telemetry-server -- --db-path .\telemetry.db backup --out .\snapshot.db
+cargo run -p telemetry-server -- --db-path .\snapshot.db verify
+```
+
+Device provisioning prints a bearer token once. Store it directly in the intended secure location; do not paste it into source files, issue trackers, or chat transcripts. See the [Windows deployment guide](docs/windows-agent.md) and [Android setup guide](docs/android-collector.md) for complete setup steps.
+
+## Operations and current limitations
+
+- The web dashboard is intended for a trusted private tailnet. Decide whether additional API authentication is needed if the tailnet is shared.
+- Daily encrypted backups and weekly restore verification can be scheduled on Windows. A repository on the same drive protects against some database failures, but not loss of that drive; use a separate backup destination for disaster recovery.
+- Raw high-frequency laptop samples are retained for 30 days by the guarded manual pruning command. Automatic pruning is not enabled.
+- Sleep, focus, and correlation metrics are estimates based on device signals; use their assumptions and confidence as context.
+- Linux server migration is planned and requires checking full-disk encryption, secret-file permissions, and an external-drive restore first.
+
+## Documentation
+
+- [Windows agent and server](docs/windows-agent.md)
+- [Android collector](docs/android-collector.md)
+- [Backup and restore](docs/backup-and-restore.md)
+- [Architecture and deployment decisions](DECISIONS.md)
+- [Backlog](BACKLOG.md)

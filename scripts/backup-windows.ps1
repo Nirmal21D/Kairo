@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Creates a WAL-safe SQLite snapshot of Personal Telemetry Hub and backs it up via restic.
+Creates a WAL-safe SQLite snapshot of Kairo and backs it up via restic.
 With -Verify, verifies restic repository integrity and tests restoring + verifying the latest snapshot.
 
 .DESCRIPTION

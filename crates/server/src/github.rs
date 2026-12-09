@@ -288,7 +288,7 @@ async fn sync_once(pool: &SqlitePool, client: &Client, cfg: &GitHubConfig) -> Re
             .header(header::ACCEPT, "application/vnd.github+json")
             .header(
                 header::USER_AGENT,
-                format!("PersonalTelemetryHub/{}", env!("CARGO_PKG_VERSION")),
+                format!("Kairo/{}", env!("CARGO_PKG_VERSION")),
             );
         if let Some(tok) = &cfg.token {
             req = req.bearer_auth(tok);
@@ -374,19 +374,19 @@ mod tests {
             json!({
                 "type": "PushEvent",
                 "created_at": "2026-12-08T20:00:00Z", // 2026-12-09 01:30 IST
-                "repo": {"name": "Nirmal21D/telemetry"},
+                "repo": {"name": "example-user/telemetry"},
                 "payload": {"size": 3}
             }),
             json!({
                 "type": "PullRequestEvent",
                 "created_at": "2026-12-09T10:00:00Z",
-                "repo": {"name": "Nirmal21D/other"},
+                "repo": {"name": "example-user/other"},
                 "payload": {"action": "opened", "pull_request": {"merged": false}}
             }),
             json!({
                 "type": "PullRequestEvent",
                 "created_at": "2026-12-09T11:00:00Z",
-                "repo": {"name": "Nirmal21D/other"},
+                "repo": {"name": "example-user/other"},
                 "payload": {"action": "closed", "pull_request": {"merged": true}}
             }),
         ];
@@ -400,14 +400,14 @@ mod tests {
         assert_eq!(days[0].repos_count, 2);
 
         let pool = db::open_pool(std::path::Path::new(":memory:")).await.unwrap();
-        upsert_code_activity(&pool, "Nirmal21D", 19800, &days)
+        upsert_code_activity(&pool, "example-user", 19800, &days)
             .await
             .unwrap();
         let updated = DailyCodeActivity {
             commits: 5,
             ..days[0].clone()
         };
-        upsert_code_activity(&pool, "Nirmal21D", 19800, &[updated])
+        upsert_code_activity(&pool, "example-user", 19800, &[updated])
             .await
             .unwrap();
 

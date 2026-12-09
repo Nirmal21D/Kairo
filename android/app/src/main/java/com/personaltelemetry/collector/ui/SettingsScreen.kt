@@ -145,7 +145,7 @@ fun SettingsScreen(
             OutlinedTextField(
                 value = urlInput,
                 onValueChange = { urlInput = it },
-                label = { Text("Server URL (e.g. http://100.75.204.81:8080)") },
+                label = { Text("Server URL (e.g. http://100.64.0.1:8080)") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),

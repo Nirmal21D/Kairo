@@ -15,6 +15,10 @@ backup-staging/
 restic-test-repo/
 restore-test/
 
+# Superseded planning PDFs contain owner-identifying headers; keep local copies untracked.
+/Personal Telemetry Hub Project Document.pdf
+/Personal Telemetry Hub Project Plan.pdf
+
 # Android collector local/secret build artifacts (never commit keys, tokens, or local.properties)
 android/.gradle/
 android/build/

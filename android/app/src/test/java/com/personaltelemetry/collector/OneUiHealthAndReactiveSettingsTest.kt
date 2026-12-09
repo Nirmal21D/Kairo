@@ -89,7 +89,7 @@ class OneUiHealthAndReactiveSettingsTest {
         val context: Context = ApplicationProvider.getApplicationContext()
         val settings = SettingsStore(context, testCipher)
 
-        settings.serverUrl = "http://100.75.204.81:8080"
+        settings.serverUrl = "http://100.64.0.1:8080"
         settings.setDeviceToken("pth_livecheck")
         settings.lastCollectUtcMs = 1_700_000_010_000L
         settings.lastCollectStatus = "Collected 3 events"
@@ -97,7 +97,7 @@ class OneUiHealthAndReactiveSettingsTest {
         settings.lastSyncStatus = "Uploaded 3 (dup=0, quarantined=0)"
 
         val snap = settings.diagnosticsFlow.value
-        assertEquals("http://100.75.204.81:8080", snap.serverUrl)
+        assertEquals("http://100.64.0.1:8080", snap.serverUrl)
         assertTrue(snap.configured)
         assertEquals("Collected 3 events", snap.lastCollectStatus)
         assertEquals(1_700_000_020_000L, snap.lastSyncUtcMs)

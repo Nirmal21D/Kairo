@@ -26,9 +26,9 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(name = "telemetry-agent", about = "Personal Telemetry Hub laptop agent")]
+#[command(name = "telemetry-agent", about = "Kairo laptop agent")]
 struct Cli {
-    /// Base URL of the Personal Telemetry Hub server (e.g. http://100.75.204.81:8080).
+    /// Base URL of the Kairo server (e.g. http://100.64.0.1:8080).
     #[arg(long, env = "TELEMETRY_SERVER_URL")]
     server_url: Option<String>,
 

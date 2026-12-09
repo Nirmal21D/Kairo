@@ -318,7 +318,7 @@ mod tests {
         // Verify Maud dashboard renders both events and filter dropdowns, and partial filters cleanly.
         let (status, html) = get_bytes(&app, "/").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("Personal Telemetry Hub"));
+        assert!(html.contains("Kairo"));
         assert!(html.contains("/static/htmx.min.js"));
         assert!(html.contains("wezterm"));
         assert!(html.contains("screen_session"));

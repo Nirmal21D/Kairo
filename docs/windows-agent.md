@@ -12,7 +12,7 @@ This guide installs release builds of both `telemetry-server` and `telemetry-age
 
 ## 1. Clean Up Trial Artifacts First
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 .\target\debug\telemetry-server.exe --db-path .\telemetry-agent-trial.db device revoke g15-agent-test
 Remove-Item -Force -ErrorAction SilentlyContinue .\telemetry-agent-trial.db*
 Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-trial-buffer.db*"
@@ -24,7 +24,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTele
 Allow inbound TCP `8080` **only** from Tailscale's CGNAT range (`100.64.0.0/10`) across any network profile:
 ```powershell
 New-NetFirewallRule `
-    -DisplayName "Personal Telemetry Hub (Tailscale 8080)" `
+    -DisplayName "Kairo (Tailscale 8080)" `
     -Direction Inbound `
     -Protocol TCP `
     -LocalPort 8080 `
@@ -38,7 +38,7 @@ New-NetFirewallRule `
 ## 3. Install Release Binaries into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`
 Run in a normal PowerShell window:
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo build --release -p telemetry-server -p telemetry-agent
 
@@ -69,7 +69,7 @@ $lbToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
 TELEMETRY_DB_PATH=$dataDir\telemetry.db
 TELEMETRY_BIND=${tsIp}:8080
 TELEMETRY_SERVER_LOG=$dataDir\telemetry-server.log
-LISTENBRAINZ_USER=Nirmal21
+LISTENBRAINZ_USER=example_user
 LISTENBRAINZ_TOKEN=$lbToken
 LISTENBRAINZ_CONTACT=$lbContact
 "@ | Set-Content -Path "$dataDir\server.env" -Encoding UTF8
@@ -126,7 +126,7 @@ Register-ScheduledTask `
     -Trigger $serverTrigger `
     -Principal $serverPrincipal `
     -Settings $serverSettings `
-    -Description "Personal Telemetry Hub server (reads server.env, retries Tailscale bind)" `
+    -Description "Kairo server (reads server.env, retries Tailscale bind)" `
     -Force
 ```
 
@@ -158,7 +158,7 @@ Register-ScheduledTask `
     -Trigger $agentTrigger `
     -Principal $agentPrincipal `
     -Settings $agentSettings `
-    -Description "Personal Telemetry Hub G15 background collector" `
+    -Description "Kairo G15 background collector" `
     -Force
 ```
 
@@ -166,9 +166,9 @@ Register-ScheduledTask `
 
 ## 6. Updating & Managing Both Tasks
 
-### Update installed binaries safely ([scripts/update-windows.ps1](file:///c:/Nirmal/Personal%20Pro/scripts/update-windows.ps1))
+### Update installed binaries safely ([scripts/update-windows.ps1](../scripts/update-windows.ps1))
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 .\scripts\update-windows.ps1
 ```
 Builds release binaries for both crates, signals `agent.stop` (waiting up to 8s for `telemetry-agent` to flush `agent_stop` while the server is still up) then `server.stop` (falling back to `Stop-ScheduledTask` / `Stop-Process` only if needed), copies the `.exe`s into `%LOCALAPPDATA%\PersonalTelemetryHub\bin`, and restarts both tasks.
@@ -256,7 +256,7 @@ Logs automatically rotate at **5 MB** (keeping **3** archives: `.log.1`–`.log.
 ### Clean Up Old Phase 0–3 Trial Artifacts
 Once the production `%LOCALAPPDATA%\PersonalTelemetryHub\telemetry.db` setup is running cleanly, delete leftover dev/trial SQLite files:
 ```powershell
-cd "C:\Nirmal\Personal Pro"
+cd "C:\path\to\Kairo"
 Remove-Item -Force -ErrorAction SilentlyContinue .\telemetry-dev.db*
 Remove-Item -Force -ErrorAction SilentlyContinue .\telemetry-agent-trial.db*
 Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\PersonalTelemetryHub\agent-trial-buffer.db*"

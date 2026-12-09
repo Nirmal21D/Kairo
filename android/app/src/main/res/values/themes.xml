@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.PersonalTelemetry" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.Kairo" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#0B0F17</item>
     </style>
 </resources>
