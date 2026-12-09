@@ -20,7 +20,7 @@ use crate::{
         EventQuery, GapKind, HubRichOverview, MergedEvent, MusicSummary, StepsSummary,
         TimelineItem,
     },
-    sleep::{self, SleepOverrideDecision, SleepSummaryResponse},
+    sleep::{self, IdleSuspectedBlock, SleepOverrideDecision, SleepSummaryResponse},
 };
 
 /// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
@@ -817,59 +817,13 @@ fn render_overview_tab(
             p class="narrative-text" { (narrative) }
         }
 
-        @if !sleep.idle_suspected.is_empty() {
-            section class="card" style="margin-bottom:1.1rem;border-color:rgba(246,173,85,0.35);" {
-                div class="section-head" {
-                    span class="section-title" { "Idle-Screen Check" }
-                    span class="pill pill-amber" { (sleep.idle_suspected.len()) " flagged" }
-                }
-                div class="app-bars" {
-                    @for blk in &sleep.idle_suspected {
-                        div class="doom-session" style="display:flex;justify-content:space-between;align-items:center;gap:0.8rem;flex-wrap:wrap;" {
-                            div {
-                                strong { "Were you asleep? · " (blk.app) }
-                                " · "
-                                (format_local_time(blk.app_start_utc_ms, blk.tz_offset_secs))
-                                " → "
-                                (format_local_time(blk.end_utc_ms, blk.tz_offset_secs))
-                                " (est. sleep from "
-                                (format_local_time(blk.start_utc_ms, blk.tz_offset_secs))
-                                ")"
-                                @if blk.status != "pending" {
-                                    " "
-                                    span class=(if blk.status == "confirmed" { "pill pill-teal" } else { "pill" }) {
-                                        (blk.status)
-                                    }
-                                }
-                            }
-                            div style="display:flex;gap:0.45rem;align-items:center;" {
-                                @if blk.status != "confirmed" {
-                                    form method="post" action="/sleep/override" style="margin:0;" {
-                                        input type="hidden" name="block_key" value=(blk.block_key);
-                                        input type="hidden" name="decision" value="confirmed";
-                                        input type="hidden" name="day" value=(insights.day);
-                                        input type="hidden" name="tab" value="overview";
-                                        button type="submit" style="background:var(--teal-bg);color:var(--teal);border:1px solid rgba(94,234,212,0.35);" {
-                                            "Yes, asleep"
-                                        }
-                                    }
-                                }
-                                @if blk.status != "rejected" {
-                                    form method="post" action="/sleep/override" style="margin:0;" {
-                                        input type="hidden" name="block_key" value=(blk.block_key);
-                                        input type="hidden" name="decision" value="rejected";
-                                        input type="hidden" name="day" value=(insights.day);
-                                        input type="hidden" name="tab" value="overview";
-                                        button type="submit" style="background:var(--surface-2);color:var(--text-dim);border:1px solid var(--border);" {
-                                            "No, awake"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        @let pending_idle: Vec<&IdleSuspectedBlock> = sleep
+            .idle_suspected
+            .iter()
+            .filter(|b| b.status == "pending")
+            .collect();
+        @if !pending_idle.is_empty() {
+            (render_idle_suspected_card(&pending_idle, &insights.day, "overview", "Idle-Screen Check", true))
         }
 
         // 2. Headline Wellness & Activity KPI Cards + 7-Day Trend Sparklines
@@ -1292,6 +1246,86 @@ fn render_health_tab(
                             }
                             @if let Some(ok) = c.last_success_utc_ms {
                                 div class="cov-meta" { "Last success " (format_relative_age(now_ms, ok)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        @let resolved_idle: Vec<&IdleSuspectedBlock> = insights
+            .sleep_summary
+            .idle_suspected
+            .iter()
+            .filter(|b| b.status != "pending")
+            .collect();
+        @if !resolved_idle.is_empty() {
+            (render_idle_suspected_card(&resolved_idle, &insights.day, "health", "Idle-Screen Sleep Overrides", false))
+        }
+    }
+}
+
+fn render_idle_suspected_card(
+    blocks: &[&IdleSuspectedBlock],
+    day: &str,
+    tab: &str,
+    title: &str,
+    highlight_amber: bool,
+) -> Markup {
+    let border_style = if highlight_amber {
+        "margin-bottom:1.1rem;border-color:rgba(246,173,85,0.35);"
+    } else {
+        "margin-top:0.2rem;"
+    };
+    html! {
+        section class="card" style=(border_style) {
+            div class="section-head" {
+                span class="section-title" { (title) }
+                span class=(if highlight_amber { "pill pill-amber" } else { "pill" }) {
+                    (blocks.len()) (if highlight_amber { " flagged" } else { " saved" })
+                }
+            }
+            div class="app-bars" {
+                @for blk in blocks {
+                    div class="doom-session" style="display:flex;justify-content:space-between;align-items:center;gap:0.8rem;flex-wrap:wrap;" {
+                        div {
+                            strong { "Were you asleep? · " (blk.app) }
+                            " · "
+                            (format_local_time(blk.app_start_utc_ms, blk.tz_offset_secs))
+                            " → "
+                            (format_local_time(blk.end_utc_ms, blk.tz_offset_secs))
+                            " (est. sleep from "
+                            (format_local_time(blk.start_utc_ms, blk.tz_offset_secs))
+                            ")"
+                            @if blk.status != "pending" {
+                                " "
+                                span class=(if blk.status == "confirmed" { "pill pill-teal" } else { "pill" }) {
+                                    (blk.status)
+                                }
+                            }
+                        }
+                        div style="display:flex;gap:0.45rem;align-items:center;" {
+                            @if blk.status != "confirmed" {
+                                form method="post" action="/sleep/override" style="margin:0;" {
+                                    input type="hidden" name="block_key" value=(blk.block_key);
+                                    input type="hidden" name="decision" value="confirmed";
+                                    input type="hidden" name="day" value=(day);
+                                    input type="hidden" name="tab" value=(tab);
+                                    button type="submit" style="background:var(--teal-bg);color:var(--teal);border:1px solid rgba(94,234,212,0.35);" {
+                                        "Yes, asleep"
+                                    }
+                                }
+                            }
+                            @if blk.status != "rejected" {
+                                form method="post" action="/sleep/override" style="margin:0;" {
+                                    input type="hidden" name="block_key" value=(blk.block_key);
+                                    input type="hidden" name="decision" value="rejected";
+                                    input type="hidden" name="day" value=(day);
+                                    input type="hidden" name="tab" value=(tab);
+                                    button type="submit" style="background:var(--surface-2);color:var(--text-dim);border:1px solid var(--border);" {
+                                        "No, awake"
+                                    }
+                                }
                             }
                         }
                     }
@@ -1973,7 +2007,13 @@ mod tests {
         .unwrap()
         .date()
         .to_string();
-        sqlx::query("INSERT INTO raw_events (id, device_id, epoch, seq, source, external_id, payload, received_at_utc_ms) VALUES ('r1', ?, 'e', 1, 'phone', NULL, '{}', ?), ('r2', ?, 'e', 2, 'phone', NULL, '{}', ?), ('rl1', NULL, NULL, NULL, 'listenbrainz', 'ext1', '{}', ?);")
+        let two_days_ago = yesterday_midnight - 86_400_000;
+        let idle_s = two_days_ago - 7_200_000; // 22:00 UTC two nights before yesterday
+        let idle_e = two_days_ago - 1_800_000; // 23:30 UTC (90m continuous)
+        let idle_key = format!("idle:{idle_s}:{idle_e}");
+        sqlx::query("INSERT INTO raw_events (id, device_id, epoch, seq, source, external_id, payload, received_at_utc_ms) VALUES ('r1', ?, 'e', 1, 'phone', NULL, '{}', ?), ('r2', ?, 'e', 2, 'phone', NULL, '{}', ?), ('r3', ?, 'e', 3, 'phone', NULL, '{}', ?), ('r4', ?, 'e', 4, 'phone', NULL, '{}', ?), ('rl1', NULL, NULL, NULL, 'listenbrainz', 'ext1', '{}', ?);")
+            .bind(&phone.id).bind(now)
+            .bind(&phone.id).bind(now)
             .bind(&phone.id).bind(now)
             .bind(&phone.id).bind(now)
             .bind(now)
@@ -1981,9 +2021,13 @@ mod tests {
         sqlx::query("INSERT INTO events (id, raw_event_id, device_id, epoch, seq, source, kind, external_id, start_utc_ms, end_utc_ms, tz_offset_secs, value, metadata, created_at_utc_ms) VALUES
             ('e1', 'r1', ?, 'e', 1, 'phone', 'screen_state', NULL, ?, ?, 0, NULL, '{\"state\":\"screen_off\"}', ?),
             ('e2', 'r2', ?, 'e', 2, 'phone', 'screen_state', NULL, ?, ?, 0, NULL, '{\"state\":\"screen_on\"}', ?),
+            ('e3', 'r3', ?, 'e', 3, 'phone', 'screen_session', NULL, ?, ?, 0, 5400, '{\"app\":\"SocialApp\",\"session_id\":\"s_ui\",\"closed_reason\":\"app_switch\"}', ?),
+            ('e4', 'r4', ?, 'e', 4, 'phone', 'battery_sample', NULL, ?, ?, 0, 80, '{\"battery_pct\":80,\"is_charging\":true}', ?),
             ('el1', 'rl1', NULL, NULL, NULL, 'listenbrainz', 'listen', 'ext1', ?, ?, 0, NULL, '{\"track_name\":\"Night Track\",\"artist_name\":\"Sleep Artist\"}', ?);")
             .bind(&phone.id).bind(off).bind(off).bind(now)
             .bind(&phone.id).bind(wake).bind(wake).bind(now)
+            .bind(&phone.id).bind(idle_s).bind(idle_e).bind(now)
+            .bind(&phone.id).bind(idle_s + 60_000).bind(idle_s + 60_000).bind(now)
             .bind(asleep_listen).bind(asleep_listen).bind(now)
             .execute(&pool).await.unwrap();
 
@@ -2006,6 +2050,53 @@ mod tests {
         .unwrap();
         assert!(html_excluded.contains("Include asleep"));
         assert!(!html_excluded.contains("Sleep Artist (1)"));
+        assert!(html_excluded.contains("Idle-Screen Check"));
+
+        let confirm_idle = Request::builder()
+            .method("POST")
+            .uri("/sleep/override")
+            .header(header::HOST, "100.75.204.81:8080")
+            .header(header::ORIGIN, "http://100.75.204.81:8080")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("block_key={idle_key}&decision=confirmed&day={y_day}")))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(confirm_idle).await.unwrap().status(), StatusCode::SEE_OTHER);
+
+        let page_after_confirm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?day={y_day}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html_after_confirm = String::from_utf8(
+            axum::body::to_bytes(page_after_confirm.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !html_after_confirm.contains("Idle-Screen Check"),
+            "confirmed idle check must disappear from Overview"
+        );
+
+        let health_page = app
+            .clone()
+            .oneshot(Request::builder().uri("/?tab=health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let health_html = String::from_utf8(
+            axum::body::to_bytes(health_page.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(health_html.contains("Idle-Screen Sleep Overrides"));
 
         let page_included = app
             .oneshot(
