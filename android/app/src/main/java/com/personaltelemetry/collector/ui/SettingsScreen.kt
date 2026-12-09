@@ -274,17 +274,20 @@ fun SettingsScreen(
 
             ChecklistRow(
                 icon = Icons.AutoMirrored.Rounded.DirectionsWalk,
-                title = "Health Connect Steps",
+                title = "Health Connect",
                 pillLabel = when {
-                    hcStatus.readStepsGranted && (!hcStatus.backgroundReadSupported || hcStatus.backgroundReadGranted) -> "Steps + BG"
+                    hcStatus.readStepsGranted && (!hcStatus.backgroundReadSupported || hcStatus.backgroundReadGranted) ->
+                        "Steps + ${hcStatus.extendedGrantedCount}/4"
                     hcStatus.readStepsGranted -> "FG only"
                     else -> "Grant"
                 },
                 ok = hcStatus.readStepsGranted && (!hcStatus.backgroundReadSupported || hcStatus.backgroundReadGranted),
             )
 
+            val needsExtendedHc = hcStatus.available &&
+                hcStatus.extendedGrantedCount < StepsCollector.EXTENDED_HEALTH_PERMISSIONS.size
             if (!bgHealth.batteryUnrestricted || !bgHealth.tailscaleVpnActive || !hcStatus.readStepsGranted ||
-                (hcStatus.backgroundReadSupported && !hcStatus.backgroundReadGranted)
+                (hcStatus.backgroundReadSupported && !hcStatus.backgroundReadGranted) || needsExtendedHc
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     if (!bgHealth.batteryUnrestricted) {
@@ -295,7 +298,7 @@ fun SettingsScreen(
                             Text("Set Unrestricted")
                         }
                     }
-                    if (!hcStatus.readStepsGranted || (hcStatus.backgroundReadSupported && !hcStatus.backgroundReadGranted)) {
+                    if (!hcStatus.readStepsGranted || (hcStatus.backgroundReadSupported && !hcStatus.backgroundReadGranted) || needsExtendedHc) {
                         Button(
                             modifier = Modifier.weight(1f),
                             onClick = {
@@ -303,7 +306,12 @@ fun SettingsScreen(
                                 else StepsCollector.openHealthConnectUpdateOrSettings(context)
                             },
                         ) {
-                            Text(if (hcStatus.readStepsGranted) "Grant BG Steps" else "Grant Steps")
+                            val label = when {
+                                !hcStatus.readStepsGranted -> "Grant Steps"
+                                hcStatus.backgroundReadSupported && !hcStatus.backgroundReadGranted -> "Grant BG Steps"
+                                else -> "Grant Health (${hcStatus.extendedGrantedCount}/4)"
+                            }
+                            Text(label)
                         }
                     }
                     if (!bgHealth.tailscaleVpnActive) {
