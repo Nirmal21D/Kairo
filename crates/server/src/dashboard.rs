@@ -23,8 +23,10 @@ use crate::{
     sleep::{self, IdleSuspectedBlock, SleepOverrideDecision, SleepSummaryResponse},
 };
 
-/// Vendored pre-built htmx 2.0.4 embedded in the server binary (no CDN).
+/// Vendored pre-built htmx 2.0.4 and uPlot 1.6.31 embedded in the server binary (no CDN).
 const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
+const UPLOT_JS: &str = include_str!("../assets/uPlot.iife.min.js");
+const UPLOT_CSS: &str = include_str!("../assets/uPlot.min.css");
 
 const BASE_CSS: &str = r#"
 :root {
@@ -373,16 +375,40 @@ pub struct DashboardQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub include_sleep_listens: Option<bool>,
+    #[serde(default)]
+    pub partial: Option<String>,
 }
 
-/// `GET /static/htmx.min.js` — serves the locally vendored htmx bundle from binary memory.
+/// `GET /static/htmx.min.js` & `GET /assets/htmx.min.js` — serves vendored htmx.
 pub async fn htmx_js() -> impl IntoResponse {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
         HTMX_JS,
+    )
+}
+
+/// `GET /assets/uPlot.iife.min.js` — serves vendored uPlot bundle.
+pub async fn uplot_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        UPLOT_JS,
+    )
+}
+
+/// `GET /assets/uPlot.min.css` — serves vendored uPlot stylesheet.
+pub async fn uplot_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        UPLOT_CSS,
     )
 }
 
@@ -479,6 +505,37 @@ pub async fn index(
         _ => "Daily Overview",
     };
 
+    let main_inner = html! {
+        @if insights.is_today && active_tab != "settings" {
+            div id="live-poller"
+                style="display:none;"
+                hx-get=(format!("/?tab={active_tab}&day={}&include_sleep_listens={include_sleep_listens}&partial=1", insights.day))
+                hx-trigger="every 15s"
+                hx-target="#main-content"
+                hx-swap="innerHTML" {}
+        }
+        (render_topbar(tab_title, active_tab, &insights))
+
+        @match active_tab {
+            "timeline" => (render_timeline_tab(&sources, &devices_list, &event_filter, &timeline_items, events.len())),
+            "health" => (render_health_tab(&insights, &coverage, &rich, &connectors, &devices_list)),
+            "settings" => (render_settings_tab(&doom_cfg, &doom_sessions, &devices_list)),
+            _ => (render_overview_tab(&insights, &cross_analytics, &steps_summary, &rich, &insights.sleep_summary, &music_summary, &connectors, &doom_cfg, &doom_sessions, &timeline_items)),
+        }
+    };
+
+    let is_partial = matches!(
+        query.partial.as_deref().map(str::trim),
+        Some("1" | "true")
+    );
+    if is_partial {
+        let frag = html! {
+            (main_inner)
+            (render_sidebar_devices(&devices_list, true))
+        };
+        return Ok(Html(frag.into_string()));
+    }
+
     let page = html! {
         (DOCTYPE)
         html lang="en" {
@@ -487,29 +544,64 @@ pub async fn index(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (PROJECT_NAME) " — " (tab_title) }
                 style { (maud::PreEscaped(BASE_CSS)) }
+                link rel="stylesheet" href="/assets/uPlot.min.css";
                 script src="/static/htmx.min.js" {}
+                script src="/assets/uPlot.iife.min.js" {}
             }
             body {
                 div class="app-layout" {
                     (render_sidebar(active_tab, &insights, &devices_list, events.len()))
-                    main class="main-area" {
-                        (render_topbar(tab_title, active_tab, &insights))
-
-                        @match active_tab {
-                            "timeline" => (render_timeline_tab(&sources, &devices_list, &event_filter, &timeline_items, events.len())),
-                            "health" => (render_health_tab(&insights, &coverage, &rich, &connectors, &devices_list)),
-                            "settings" => (render_settings_tab(&doom_cfg, &doom_sessions, &devices_list)),
-                            _ => (render_overview_tab(&insights, &cross_analytics, &steps_summary, &rich, &insights.sleep_summary, &music_summary, &connectors, &doom_cfg, &doom_sessions, &timeline_items)),
-                        }
+                    main id="main-content" class="main-area" {
+                        (main_inner)
                     }
                 }
                 (render_mobile_nav(active_tab, &insights.day))
+                script { (maud::PreEscaped(LIVE_REFRESH_JS)) }
             }
         }
     };
 
     Ok(Html(page.into_string()))
 }
+
+const LIVE_REFRESH_JS: &str = r#"
+(function () {
+  function isLiveEnabled() {
+    return localStorage.getItem('telemetry_live') !== '0';
+  }
+  function updateLiveBadge() {
+    var btn = document.getElementById('live-toggle');
+    if (!btn) return;
+    var on = isLiveEnabled();
+    btn.setAttribute('data-live', on ? '1' : '0');
+    var lbl = btn.querySelector('.live-label');
+    if (lbl) lbl.textContent = on ? 'Live · Auto-refresh' : 'Paused · Click to resume';
+  }
+  window.toggleTelemetryLive = function () {
+    localStorage.setItem('telemetry_live', isLiveEnabled() ? '0' : '1');
+    updateLiveBadge();
+  };
+  document.addEventListener('DOMContentLoaded', updateLiveBadge);
+  document.body.addEventListener('htmx:beforeRequest', function (evt) {
+    if (evt.detail && evt.detail.elt && evt.detail.elt.id === 'live-poller') {
+      var activeEl = document.activeElement;
+      var editing = activeEl && /^(INPUT|SELECT|TEXTAREA)$/.test(activeEl.tagName);
+      var openDrawer = !!document.querySelector('details[open]');
+      if (!isLiveEnabled() || document.hidden || editing || openDrawer) {
+        evt.preventDefault();
+      }
+    }
+  });
+  document.body.addEventListener('htmx:afterSwap', function () {
+    updateLiveBadge();
+    var params = new URLSearchParams(window.location.search);
+    var tab = params.get('tab') || 'overview';
+    document.querySelectorAll('.nav-link[data-tab], .mob-item[data-tab]').forEach(function (el) {
+      el.classList.toggle('active', el.getAttribute('data-tab') === tab);
+    });
+  });
+})();
+"#;
 
 /// `GET /partials/events` — htmx fragment returning just the filtered timeline list.
 pub async fn events_partial(
@@ -657,14 +749,38 @@ pub async fn update_doomscroll_settings(
     Ok(Redirect::to("/?tab=settings"))
 }
 
+fn render_sidebar_devices(devices: &[DeviceView], oob: bool) -> Markup {
+    let now_ms = devices::now_utc_ms();
+    html! {
+        div id="sidebar-devices" class="side-devices" hx-swap-oob=[if oob { Some("true") } else { None }] {
+            @for d in devices {
+                @let fresh = d.last_seen_utc_ms.is_some_and(|t| now_ms - t < 30 * 60_000);
+                div class="side-dev" {
+                    span {
+                        span class=(if !d.revoked && fresh { "dot" } else { "dot dot-warn" }) {}
+                        strong style="color:var(--text);font-weight:600;" { (d.name) }
+                    }
+                    span style="color:var(--text-muted);" {
+                        @if let Some(seen) = d.last_seen_utc_ms {
+                            (format_relative_age(now_ms, seen))
+                        } @else {
+                            "waiting"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn render_sidebar(
     active_tab: &str,
     insights: &DayInsights,
     devices: &[DeviceView],
     events_count: usize,
 ) -> Markup {
-    let now_ms = devices::now_utc_ms();
     let tab_href = |t: &str| format!("/?tab={t}&day={}", insights.day);
+    let tab_partial = |t: &str| format!("/?tab={t}&day={}&partial=1", insights.day);
     let nav_items = [
         ("overview", "Overview", String::new()),
         ("timeline", "Timeline", format!("{events_count}")),
@@ -682,11 +798,27 @@ fn render_sidebar(
                         div class="brand-sub" { "Tailscale Personal Hub" }
                     }
                 }
+                button id="live-toggle" type="button" class="side-dev"
+                    style="width:100%;margin-bottom:0.85rem;cursor:pointer;background:rgba(16,185,129,0.08);border-color:rgba(16,185,129,0.22);"
+                    onclick="window.toggleTelemetryLive()" {
+                    span style="display:flex;align-items:center;gap:0.45rem;" {
+                        span class="dot" {}
+                        span class="live-label" { "Live · Auto-refresh" }
+                    }
+                }
                 nav class="nav-group" aria-label="Primary navigation" {
                     @for (key, label, badge) in &nav_items {
                         a class=(if active_tab == *key { "nav-link active" } else { "nav-link" })
-                          href=(tab_href(key)) {
-                            span { (label) }
+                          data-tab=(*key)
+                          href=(tab_href(key))
+                          hx-get=(tab_partial(key))
+                          hx-target="#main-content"
+                          hx-swap="innerHTML"
+                          hx-push-url=(tab_href(key)) {
+                            span style="display:flex;align-items:center;gap:0.55rem;" {
+                                (crate::icons::icon(key, "nav-ico"))
+                                (label)
+                            }
                             @if !badge.is_empty() {
                                 span class="nav-badge" { (badge) }
                             }
@@ -696,24 +828,7 @@ fn render_sidebar(
             }
 
             div class="sidebar-foot" {
-                div class="side-devices" {
-                    @for d in devices {
-                        @let fresh = d.last_seen_utc_ms.is_some_and(|t| now_ms - t < 30 * 60_000);
-                        div class="side-dev" {
-                            span {
-                                span class=(if !d.revoked && fresh { "dot" } else { "dot dot-warn" }) {}
-                                strong style="color:var(--text);font-weight:600;" { (d.name) }
-                            }
-                            span style="color:var(--text-muted);" {
-                                @if let Some(seen) = d.last_seen_utc_ms {
-                                    (format_relative_age(now_ms, seen))
-                                } @else {
-                                    "waiting"
-                                }
-                            }
-                        }
-                    }
-                }
+                (render_sidebar_devices(devices, false))
                 div class="api-mini" {
                     a class="api-pill" href="/v1/events" { "events" }
                     a class="api-pill" href="/v1/devices" { "devices" }
@@ -739,7 +854,12 @@ fn render_mobile_nav(active_tab: &str, day: &str) -> Markup {
         nav class="mobile-nav" aria-label="Mobile navigation" {
             @for (key, label) in items {
                 a class=(if active_tab == key { "mob-item active" } else { "mob-item" })
-                  href=(format!("/?tab={key}&day={day}")) {
+                  data-tab=(key)
+                  href=(format!("/?tab={key}&day={day}"))
+                  hx-get=(format!("/?tab={key}&day={day}&partial=1"))
+                  hx-target="#main-content"
+                  hx-swap="innerHTML"
+                  hx-push-url=(format!("/?tab={key}&day={day}")) {
                     span { (label) }
                 }
             }
@@ -748,18 +868,24 @@ fn render_mobile_nav(active_tab: &str, day: &str) -> Markup {
 }
 
 fn render_topbar(title: &str, active_tab: &str, insights: &DayInsights) -> Markup {
+    let prev_url = format!("/?tab={active_tab}&day={}", insights.prev_day);
+    let prev_partial = format!("/?tab={active_tab}&day={}&partial=1", insights.prev_day);
+    let next_url = format!("/?tab={active_tab}&day={}", insights.next_day);
+    let next_partial = format!("/?tab={active_tab}&day={}&partial=1", insights.next_day);
+    let today_url = format!("/?tab={active_tab}");
+    let today_partial = format!("/?tab={active_tab}&partial=1");
     html! {
         header class="topbar" {
             h2 class="page-title" { (title) }
             div class="day-switcher" {
-                a class="day-btn" href=(format!("/?tab={active_tab}&day={}", insights.prev_day)) aria-label="Previous day" { "‹" }
+                a class="day-btn" href=(prev_url) hx-get=(prev_partial) hx-target="#main-content" hx-swap="innerHTML" hx-push-url=(prev_url) aria-label="Previous day" { "‹" }
                 form class="day-date-form" method="get" action="/" {
                     input type="hidden" name="tab" value=(active_tab);
                     input type="date" name="day" value=(insights.day) onchange="this.form.submit()";
                 }
                 @if !insights.is_today {
-                    a class="day-btn" href=(format!("/?tab={active_tab}&day={}", insights.next_day)) aria-label="Next day" { "›" }
-                    a class="day-btn" href=(format!("/?tab={active_tab}")) { "Today" }
+                    a class="day-btn" href=(next_url) hx-get=(next_partial) hx-target="#main-content" hx-swap="innerHTML" hx-push-url=(next_url) aria-label="Next day" { "›" }
+                    a class="day-btn" href=(today_url) hx-get=(today_partial) hx-target="#main-content" hx-swap="innerHTML" hx-push-url=(today_url) { "Today" }
                 } @else {
                     span class="day-btn" style="opacity:0.35;pointer-events:none;" { "›" }
                 }
@@ -1305,7 +1431,7 @@ fn render_health_tab(
                         " · Disk free " (format!("{df:.0}%"))
                     }
                     @if let (Some(rx), Some(tx)) = (rich.laptop_net_rx_kb_s, rich.laptop_net_tx_kb_s) {
-                        " · Net ↓" (format!("{rx:.0}")) " ↑" (format!("{tx:.0}")) " KB/s"
+                        " · " (format_net_rate(rx, tx))
                     }
                 }
                 div class="cov-meta" {
@@ -1939,13 +2065,25 @@ fn summarize_event(ev: &crate::queries::EventView) -> (String, &'static str, boo
                 ev.metadata.get("net_tx_kb_s").and_then(Value::as_f64),
             ) && (rx >= 1.0 || tx >= 1.0)
             {
-                summary.push_str(&format!(" · Net ↓{rx:.0} ↑{tx:.0} KB/s"));
+                summary.push_str(&format!(" · {}", format_net_rate(rx, tx)));
             }
             let pill = if slow { "pill pill-amber" } else { "pill" };
             (summary, pill, !slow)
         }
         _ => (format!("{} · {}", ev.source, ev.kind), "pill", false),
     }
+}
+
+fn format_rate_kb_s(kb_s: f64) -> String {
+    if kb_s >= 1024.0 {
+        format!("{:.1} MB/s", kb_s / 1024.0)
+    } else {
+        format!("{:.0} KB/s", kb_s)
+    }
+}
+
+fn format_net_rate(rx_kb_s: f64, tx_kb_s: f64) -> String {
+    format!("RX {} · TX {}", format_rate_kb_s(rx_kb_s), format_rate_kb_s(tx_kb_s))
 }
 
 fn event_subtitle(ev: &crate::queries::EventView) -> Option<String> {
@@ -2295,5 +2433,36 @@ mod tests {
 
         let missing_html = super::render_backup_status(None, now_ms).into_string();
         assert!(missing_html.contains("no marker"));
+    }
+
+    #[tokio::test]
+    async fn partial_swap_assets_and_net_formatting() {
+        assert_eq!(super::format_net_rate(12_631.0, 129.0), "RX 12.3 MB/s · TX 129 KB/s");
+
+        let pool = db::open_pool(std::path::Path::new(":memory:")).await.unwrap();
+        let app = build_router(pool.clone());
+
+        let partial = app
+            .clone()
+            .oneshot(Request::builder().uri("/?tab=overview&partial=1").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::OK);
+        let p_body = String::from_utf8(
+            axum::body::to_bytes(partial.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(!p_body.contains("<!DOCTYPE html>"));
+        assert!(p_body.contains("id=\"live-poller\""));
+        assert!(p_body.contains("id=\"sidebar-devices\""));
+
+        for asset in ["/assets/htmx.min.js", "/assets/uPlot.iife.min.js", "/assets/uPlot.min.css"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(asset).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "asset {asset}");
+        }
     }
 }

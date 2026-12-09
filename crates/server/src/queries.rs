@@ -1129,14 +1129,25 @@ pub async fn get_day_insights_opts(
             agent_cpu_latest_pct = meta.get("agent_cpu_pct").and_then(Value::as_f64).or(agent_cpu_latest_pct);
             agent_ram_latest_mb = meta.get("agent_ram_mb").and_then(Value::as_f64).or(agent_ram_latest_mb);
             if let Some(arr) = meta.get("top_processes").and_then(Value::as_array) {
-                top_processes.clear();
-                for p in arr.iter().take(5) {
+                let mut by_exe: HashMap<String, (String, f64, f64)> = HashMap::new();
+                for p in arr {
                     if let Some(name) = p.get("name").and_then(Value::as_str) {
                         let c = p.get("cpu_pct").and_then(Value::as_f64).unwrap_or(0.0);
                         let m = p.get("ram_mb").and_then(Value::as_f64).unwrap_or(0.0);
-                        top_processes.push((name.to_owned(), c, m));
+                        let key = name.to_ascii_lowercase();
+                        let entry = by_exe.entry(key).or_insert_with(|| (name.to_owned(), 0.0, 0.0));
+                        entry.1 += c;
+                        entry.2 += m;
                     }
                 }
+                let mut grouped: Vec<(String, f64, f64)> = by_exe.into_values().collect();
+                grouped.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                grouped.truncate(5);
+                top_processes = grouped;
             }
             if meta.get("slowdown").and_then(Value::as_bool) == Some(true) {
                 let reason = meta

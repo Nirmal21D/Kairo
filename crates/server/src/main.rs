@@ -8,6 +8,7 @@ mod db;
 mod devices;
 mod doomscroll;
 mod github;
+mod icons;
 mod ingest;
 mod listenbrainz;
 mod purge;
@@ -197,6 +198,9 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/settings/doomscroll", post(dashboard::update_doomscroll_settings))
         .route("/sleep/override", post(dashboard::update_sleep_override))
         .route("/static/htmx.min.js", get(dashboard::htmx_js))
+        .route("/assets/htmx.min.js", get(dashboard::htmx_js))
+        .route("/assets/uPlot.iife.min.js", get(dashboard::uplot_js))
+        .route("/assets/uPlot.min.css", get(dashboard::uplot_css))
         .route("/health", get(health))
         .route(
             "/v1/ingest",
