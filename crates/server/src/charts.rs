@@ -96,6 +96,7 @@ pub fn render_7d_bars_svg(values: &[i64], day_labels: &[String], accent: &str, e
 }
 
 /// Renders a clean SVG polyline sparkline (used for 24h CPU load or smooth trend curves).
+#[allow(dead_code)]
 pub fn render_polyline_svg(points: &[f64], stroke: &str, label: &str) -> Markup {
     let w = 320.0f64;
     let h = 64.0f64;
@@ -235,36 +236,37 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                     span class="muted-inline" { "Rest, Laptop, Phone & Music aligned (" (insights.day) ")" }
                 }
                 div class="swim-legend" {
-                    span class="leg-item" { span class="legend-dot" style="background:#818cf8" {} "Rest/Sleep" }
-                    span class="leg-item" { span class="legend-dot" style="background:#5eead4" {} "Dev" }
-                    span class="leg-item" { span class="legend-dot" style="background:#7dd3fc" {} "Browser" }
-                    span class="leg-item" { span class="legend-dot" style="background:#b794f4" {} "Phone" }
-                    span class="leg-item" { span class="legend-dot" style="background:#f59e0b" {} "Doomscroll/Media" }
+                    span class="leg-item" { span class="legend-dot" style="background:#4f46e5" {} "Rest/Sleep" }
+                    span class="leg-item" { span class="legend-dot" style="background:#2563eb" {} "Dev" }
+                    span class="leg-item" { span class="legend-dot" style="background:#0284c7" {} "Browser" }
+                    span class="leg-item" { span class="legend-dot" style="background:#7c3aed" {} "Phone" }
+                    span class="leg-item" { span class="legend-dot" style="background:#d97706" {} "Doomscroll/Media" }
                 }
             }
 
             div class="swimlane-scroll" {
+                div id="swim-tooltip" class="swim-tip" {}
                 svg class="swim-svg" viewBox=(format!("0 0 {total_w:.0} {svg_h:.0}")) role="img" aria-label="24-hour cross-device timeline" {
                     // Hour gridlines (every 4 hours)
                     @for hr in [0_i64, 4, 8, 12, 16, 20, 24] {
                         @let gx = label_w + ((hr as f64 / 24.0) * plot_w);
                         line x1=(format!("{gx:.1}")) y1="12" x2=(format!("{gx:.1}")) y2=(format!("{grid_bottom:.0}"))
-                             stroke="#202938" stroke-width="1" stroke-dasharray="2 3" {}
-                        text x=(format!("{gx:.1}")) y=(format!("{hour_y:.0}")) text-anchor="middle" fill="#6f7c91" font-size="9.5" {
+                             stroke="#e4e4e7" stroke-width="1" stroke-dasharray="2 3" {}
+                        text x=(format!("{gx:.1}")) y=(format!("{hour_y:.0}")) text-anchor="middle" fill="#71717a" font-size="9.5" {
                             (format!("{hr:02}:00"))
                         }
                     }
 
                     // Lane tracks
                     @for (name, y) in [("Rest", 18.0), ("Laptop", 50.0), ("Phone", 82.0)] {
-                        text x="6" y=(format!("{:.1}", y + 14.0)) fill="#93a1b5" font-size="10.5" font-weight="600" { (name) }
+                        text x="6" y=(format!("{:.1}", y + 14.0)) fill="#52525b" font-size="10.5" font-weight="600" { (name) }
                         rect x=(format!("{label_w:.1}")) y=(format!("{y:.1}"))
-                             width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#131924" stroke="#1e2736" stroke-width="1" {}
+                             width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#f4f4f5" stroke="#e4e4e7" stroke-width="1" {}
                     }
                     @if has_calendar {
-                        text x="6" y="128.0" fill="#93a1b5" font-size="10.5" font-weight="600" { "Calendar" }
+                        text x="6" y="128.0" fill="#52525b" font-size="10.5" font-weight="600" { "Calendar" }
                         rect x=(format!("{label_w:.1}")) y="114.0"
-                             width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#131924" stroke="#1e2736" stroke-width="1" {}
+                             width=(format!("{plot_w:.1}")) height="20" rx="5" fill="#f4f4f5" stroke="#e4e4e7" stroke-width="1" {}
                     }
 
                     // Swimlane activity blocks
@@ -276,35 +278,38 @@ pub fn render_24h_swimlane(insights: &DayInsights, doom_packages: &[String]) -> 
                         @let is_doom = blk.lane == SwimLane::Phone
                             && doom_packages.iter().any(|p| blk.label.to_ascii_lowercase().contains(p));
                         @let fill = match blk.lane {
-                            SwimLane::Rest => if blk.category == "Sleep" { "#818cf8" } else { "#475569" },
-                            SwimLane::Laptop => color_for_category(&blk.category, "#7dd3fc"),
-                            SwimLane::Phone => if is_doom { "#f59e0b" } else { "#b794f4" },
-                            SwimLane::Calendar => "#34d399",
+                            SwimLane::Rest => if blk.category == "Sleep" { "#4f46e5" } else { "#71717a" },
+                            SwimLane::Laptop => color_for_category(&blk.category, "#2563eb"),
+                            SwimLane::Phone => if is_doom { "#d97706" } else { "#7c3aed" },
+                            SwimLane::Calendar => "#10b981",
                         };
-                        @let opacity = if blk.lane == SwimLane::Rest && blk.category != "Sleep" { "0.45" } else { "0.92" };
+                        @let opacity = if blk.lane == SwimLane::Rest && blk.category != "Sleep" { "0.35" } else { "0.92" };
                         @let t1 = format_local_time(blk.start_utc_ms, insights.tz_offset_secs);
                         @let t2 = format_local_time(blk.end_utc_ms, insights.tz_offset_secs);
                         @let dur = format_duration(blk.end_utc_ms - blk.start_utc_ms);
+                        @let tip_text = format!("{} ({}) · {} · {} → {}", blk.label, blk.category, dur, t1, t2);
                         rect x=(format!("{x1:.1}")) y=(format!("{y:.1}"))
                              width=(format!("{bw:.1}")) height="16" rx="3.5"
-                             fill=(fill) fill-opacity=(opacity) {
-                            title { (blk.label) " (" (blk.category) ") · " (dur) " · " (t1) " → " (t2) }
+                             fill=(fill) fill-opacity=(opacity)
+                             data-tip=(tip_text) {
+                            title { (tip_text) }
                         }
                     }
 
                     // ListenBrainz dots along the bottom of Laptop/Phone gap
                     @for (ts, track_label) in &insights.listen_marks {
                         @let mx = pct_x(*ts);
-                        circle cx=(format!("{mx:.1}")) cy="109" r="3" fill="#34d399" {
-                            title { "♫ " (track_label) " · " (format_local_time(*ts, insights.tz_offset_secs)) }
+                        @let mtip = format!("♫ {} · {}", track_label, format_local_time(*ts, insights.tz_offset_secs));
+                        circle cx=(format!("{mx:.1}")) cy="109" r="3" fill="#10b981" data-tip=(mtip) {
+                            title { (mtip) }
                         }
                     }
 
                     // Current time indicator line when viewing today
                     @if let Some(nx) = now_line_x {
-                        line x1=(format!("{nx:.1}")) y1="10" x2=(format!("{nx:.1}")) y2="112"
-                             stroke="#eef2f7" stroke-width="1.4" stroke-opacity="0.7" {}
-                        circle cx=(format!("{nx:.1}")) cy="10" r="2.5" fill="#eef2f7" {}
+                        line x1=(format!("{nx:.1}")) y1="10" x2=(format!("{nx:.1}")) y2=(format!("{grid_bottom:.0}"))
+                             stroke="#111111" stroke-width="1.5" stroke-opacity="0.75" {}
+                        circle cx=(format!("{nx:.1}")) cy="10" r="2.8" fill="#2563eb" {}
                     }
                 }
             }
