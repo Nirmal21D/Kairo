@@ -11,14 +11,15 @@ The detailed, prioritized roadmap—including nontechnical setup, Linux support,
 - Hourly/daily rollups and a guarded manual pruning command for old `system_sample` rows. Pruning checks rollup coverage and requires a dry run or explicit confirmation.
 - Coverage explanations, cross-signal analytics, sleep estimates with user overrides, and configurable doomscroll detection.
 - Web and Android dashboard redesigns, including the web Bento views and Android Espresso theme.
+- Owner session login / Tailscale Serve header auth protecting `/`, `/v1/*`, `/settings/*`, and `/sleep/*`.
+- Opt-in secondary off-drive Restic backups (`RESTIC_SECONDARY_REPO`) and automated 24h `system_sample` pruning (`KAIRO_AUTO_PRUNE_DAYS`).
+- QR / pairing-code enrollment (`KAIRO-XXXX-XXXX`, `telemetry-agent pair`, Android QR scanner), first-run Android Setup Wizard, `scripts/setup-kairo.ps1`, and GitHub Actions CI/Release workflows.
 
 ## Deferred Data Sources
 - Steam
 - LeetCode and Codeforces
 
 ## Security, Privacy & Operations
-- Decide whether the current tailnet-only read API needs authentication if the tailnet is shared.
-- Decide whether to automate rolling pruning. The current implementation is an operator-run command; it does not automatically delete old samples.
 - Improve slowdown attribution with available-memory and disk-queue signals; the current collector records CPU, temperature, and memory thresholds.
 - Review secret/config file permissions and rotate deployed tokens before treating production deployment as final.
 

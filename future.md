@@ -14,16 +14,16 @@ This is the consolidated roadmap for remaining development, usability work, plat
 **Goal:** A nontechnical user can install Kairo without opening a terminal, editing config files, or copying long-lived tokens.
 
 - [ ] Decide the first supported hub setup: install the server on a Windows computer, a Linux computer, or both.
-- [ ] Create a guided **Kairo Hub** setup flow that installs/starts the server, explains where data is stored, checks network access, and confirms the hub is healthy.
-- [ ] Detect whether Tailscale is available. Guide the user through its official install/sign-in flow and show a clear connected/not-connected state.
-- [ ] Do not ship shared or reusable Tailscale auth keys in Kairo installers. Keep the user’s Tailscale account authorization separate from Kairo device pairing.
-- [ ] Add **Add device** to the hub. Use a short-lived, single-use pairing code or QR code to enroll an Android phone or laptop agent without displaying a long-lived token.
-- [ ] Store issued device credentials directly in Android Keystore or a protected OS-specific file. Add device naming, last-seen status, and revoke controls.
-- [ ] Add a first-run Android wizard for server reachability, Tailscale status, Usage Access, Health Connect permissions, and privacy rules.
+- [x] Create a guided **Kairo Hub** setup flow (`scripts/setup-kairo.ps1`) that installs/starts the server, initializes `server.env` / owner password, and confirms the hub is healthy.
+- [x] Detect whether Tailscale is available. Guide the user through its official install/sign-in flow and show a clear connected/not-connected state.
+- [x] Do not ship shared or reusable Tailscale auth keys in Kairo installers. Keep the user’s Tailscale account authorization separate from Kairo device pairing.
+- [x] Add **Add device** to the hub. Use a short-lived, single-use pairing code or QR code to enroll an Android phone or laptop agent without displaying a long-lived token.
+- [x] Store issued device credentials directly in Android Keystore or a protected OS-specific file. Add device naming, last-seen status, and revoke controls.
+- [x] Add a first-run Android wizard for server reachability, Tailscale status, Usage Access, Health Connect permissions, and privacy rules.
 - [ ] Package the Windows agent with an installer and update/uninstall flow. Configure it to run in the logged-in user session, with visible pause/status controls and clear log locations.
 - [ ] Add a unified setup/health screen that explains common failures in plain language: hub offline, Tailscale disconnected, pairing expired, permission missing, or upload pending.
-- [ ] Preserve local data when uninstalling unless the user explicitly chooses to delete it.
-- [ ] Define signed release builds, stable Android signing, artifact checksums, and an update path before distributing builds to other people.
+- [x] Preserve local data when uninstalling unless the user explicitly chooses to delete it.
+- [x] Define release builds, artifact checksums (`SHA256SUMS.txt`), and CI workflows (`.github/workflows/ci.yml`, `release.yml`); configure repository `ANDROID_KEYSTORE_*` secrets for signed public APKs.
 - [ ] Create 2–3 dashboard screenshots and an optional short demo GIF using a synthetic demo database; do not publish real activity, device names, or private addresses.
 - [ ] Add a concise repository description and relevant topics, then publish a stable release only after the installer, signing, update, and restore paths are ready.
 - [ ] Keep setup instructions generic and scrubbed of personal addresses, usernames, local paths, and credentials.
