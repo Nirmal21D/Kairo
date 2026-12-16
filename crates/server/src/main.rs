@@ -1,5 +1,6 @@
 mod analytics;
 mod api;
+mod auth;
 mod calendar;
 mod charts;
 mod coverage;
@@ -138,6 +139,12 @@ enum Command {
         #[command(subcommand)]
         action: DoomscrollAction,
     },
+    /// Configure or rotate the owner password used to protect the web dashboard and read APIs.
+    SetPassword {
+        /// New owner password (min 8 chars). Omit to enter interactively via stdin.
+        #[arg(long)]
+        password: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -192,11 +199,27 @@ impl From<CliDeviceKind> for DeviceKind {
 
 /// Builds the Axum router with shared SQLite state and body-size guardrails.
 pub fn build_router(pool: SqlitePool) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/", get(dashboard::index))
         .route("/partials/events", get(dashboard::events_partial))
         .route("/settings/doomscroll", post(dashboard::update_doomscroll_settings))
         .route("/sleep/override", post(dashboard::update_sleep_override))
+        .route("/v1/events", get(api::get_events))
+        .route("/v1/devices", get(api::get_devices))
+        .route("/v1/coverage", get(api::get_coverage))
+        .route("/v1/connectors", get(api::get_connectors))
+        .route("/v1/doomscroll", get(api::get_doomscroll))
+        .route("/v1/sleep", get(api::get_sleep))
+        .route("/v1/analytics", get(api::get_analytics))
+        .layer(axum::middleware::from_fn_with_state(
+            pool.clone(),
+            auth::require_owner_auth,
+        ));
+
+    Router::new()
+        .merge(protected)
+        .route("/login", get(auth::login_page).post(auth::login_submit))
+        .route("/logout", post(auth::logout_submit))
         .route("/static/htmx.min.js", get(dashboard::htmx_js))
         .route("/assets/htmx.min.js", get(dashboard::htmx_js))
         .route("/assets/uPlot.iife.min.js", get(dashboard::uplot_js))
@@ -206,13 +229,6 @@ pub fn build_router(pool: SqlitePool) -> Router {
             "/v1/ingest",
             post(ingest::handle_ingest).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
         )
-        .route("/v1/events", get(api::get_events))
-        .route("/v1/devices", get(api::get_devices))
-        .route("/v1/coverage", get(api::get_coverage))
-        .route("/v1/connectors", get(api::get_connectors))
-        .route("/v1/doomscroll", get(api::get_doomscroll))
-        .route("/v1/sleep", get(api::get_sleep))
-        .route("/v1/analytics", get(api::get_analytics))
         .with_state(pool)
 }
 
@@ -475,6 +491,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 println!("  packages:       {}", cfg.packages.join(", "));
             }
         },
+        Some(Command::SetPassword { password }) => {
+            let pw = match password {
+                Some(p) => p,
+                None => {
+                    eprint!("Enter new owner password (min 8 chars): ");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line.trim_end_matches(&['\r', '\n'][..]).to_owned()
+                }
+            };
+            let pool = db::open_pool(&cli.db_path).await?;
+            auth::set_owner_password(&pool, &pw).await?;
+            println!("Owner password saved. Dashboard and read APIs now require authentication.");
+        }
     }
 
     Ok(())
@@ -737,6 +767,20 @@ async fn run_server(
 
     let pool = db::open_pool(db_path).await?;
     tracing::info!(path = %db_path.display(), "database ready (WAL + migrations applied)");
+
+    let auth_cfg = auth::load_auth_config(&pool).await?;
+    if auth_cfg.trust_tailscale_serve && !addr.ip().is_loopback() {
+        return Err(format!(
+            "Refusing to start: KAIRO_TRUST_TAILSCALE_SERVE=true requires a loopback --bind address (got {addr}) to prevent header spoofing."
+        )
+        .into());
+    }
+    if !auth_cfg.is_enforced() && !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "Dashboard and read APIs have no owner password configured; run 'telemetry-server set-password' to require login"
+        );
+    }
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let signal_tx = shutdown_tx.clone();
