@@ -318,6 +318,10 @@ private fun CollectorScreen(
                 onRefreshAll = { refreshSystemChecks() },
                 onOpenPrivacyTab = { selectedTab = 1 },
                 onOpenSettingsTab = { selectedTab = 2 },
+                onRequestHealthPermissions = {
+                    val perms = StepsCollector.permissionsToRequest(hcStatus)
+                    healthConnectPermLauncher.launch(perms)
+                },
             )
             1 -> AppPrivacyScreen(
                 app = app,

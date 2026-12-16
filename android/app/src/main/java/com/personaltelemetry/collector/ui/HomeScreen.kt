@@ -90,6 +90,7 @@ fun HomeScreen(
     onRefreshAll: () -> Unit,
     onOpenPrivacyTab: () -> Unit,
     onOpenSettingsTab: () -> Unit,
+    onRequestHealthPermissions: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -122,23 +123,20 @@ fun HomeScreen(
                 accentBg = TelemetryColors.ErrBg,
                 onClick = onOpenSettingsTab,
             )
-        } else if (!diagnostics.configured || !urlValid) {
-            ActionCard(
-                title = "Connect your Tailscale Hub",
-                body = "Set your hub URL and bearer token in Settings to begin syncing.",
-                ctaLabel = "Open Settings",
-                accent = TelemetryColors.AccentStrong,
-                accentBg = TelemetryColors.AccentBg,
-                onClick = onOpenSettingsTab,
-            )
-        } else if (!usageAccessGranted) {
-            ActionCard(
-                title = "Enable Usage Data Access",
-                body = "Required to measure app time and screen standby cycles locally.",
-                ctaLabel = "Grant Access",
-                accent = TelemetryColors.AccentStrong,
-                accentBg = TelemetryColors.AccentBg,
-                onClick = { UsagePermissionHelper.openUsageAccessSettings(context) },
+        } else if (!diagnostics.configured || !urlValid || !usageAccessGranted || !bgHealth.batteryUnrestricted) {
+            SetupWizardCard(
+                app = app,
+                diagnostics = diagnostics,
+                urlValid = urlValid,
+                usageAccessGranted = usageAccessGranted,
+                bgHealth = bgHealth,
+                hcStatus = hcStatus,
+                privateAppsCount = privateAppsCount,
+                onBanner = onBanner,
+                onRefreshAll = onRefreshAll,
+                onOpenPrivacyTab = onOpenPrivacyTab,
+                onOpenSettingsTab = onOpenSettingsTab,
+                onRequestHealthPermissions = onRequestHealthPermissions,
             )
         } else if (!diagnostics.hasCompletedAppReview) {
             ActionCard(
