@@ -63,6 +63,25 @@ Collectors queue events locally (`(epoch, seq)` monotonic IDs) and retry uploads
 
 The Android app has **Today**, **Privacy**, and **Settings** screens. It can collect usage summaries, screen state, battery, Health Connect steps, and optional health summaries. The Windows agent records foreground executable names, active/idle sessions, lifecycle events, and selected system metrics. Optional ListenBrainz, GitHub, Calendar, and browser-domain integrations add activity only when configured.
 
+## Screenshots
+
+### Web Dashboard (Charcoal, Off-White & Electric Blue)
+
+| Daily Overview (Bento Grid) | System & Sync Health (`uPlot` CPU/GPU) |
+|:---:|:---:|
+| ![Web Daily Overview](docs/screenshots/web-overview.png) | ![Web System & Sync Health](docs/screenshots/web-health.png) |
+| **Timeline & Events** | **Settings & API Endpoints** |
+| ![Web Timeline & Events](docs/screenshots/web-timeline.png) | ![Web Settings & Devices](docs/screenshots/web-settings.png) |
+
+### Android App (Warm Espresso & Tangerine)
+
+<p align="center">
+  <img src="docs/screenshots/android-today-ring.jpg" alt="Android Screen Time Ring" width="210">&nbsp;
+  <img src="docs/screenshots/android-today-activity.jpg" alt="Android Hourly Activity & Top Apps" width="210">&nbsp;
+  <img src="docs/screenshots/android-privacy.jpg" alt="Android Privacy Shield" width="210">&nbsp;
+  <img src="docs/screenshots/android-settings.jpg" alt="Android Settings & Health Connect" width="210">
+</p>
+
 ## Privacy model
 
 Kairo is built for personal data, so collection is narrow and visible.
