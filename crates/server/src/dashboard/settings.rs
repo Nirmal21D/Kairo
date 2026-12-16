@@ -59,6 +59,57 @@ pub(super) fn render_settings_tab(
 
         section class="card" {
             div class="section-head" {
+                span class="section-title" { "Devices & Pairing" }
+                span class="pill pill-accent" { (devices.len()) " registered" }
+            }
+            p class="muted-note" {
+                "Generate a 10-minute single-use QR / pairing code to enroll a phone or laptop without copying bearer tokens."
+            }
+            form class="doom-form" method="post" action="/devices/pair/start" style="margin-bottom:0.9rem;" {
+                label style="flex:1 1 200px;" {
+                    "Device name"
+                    input type="text" name="device_name" placeholder="e.g. Pixel 9 or ThinkPad" required;
+                }
+                label style="width:140px;" {
+                    "Kind"
+                    select name="device_kind" {
+                        option value="phone" { "Phone" }
+                        option value="laptop" { "Laptop" }
+                    }
+                }
+                button type="submit" { "Add Device" }
+            }
+            @if !devices.is_empty() {
+                div class="app-bars" {
+                    @for d in devices {
+                        div class="doom-session" style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;" {
+                            div {
+                                strong { (d.name) }
+                                " · "
+                                span class="pill" { (d.kind) }
+                                " · "
+                                code { (d.token_prefix) "…" }
+                                @if d.revoked {
+                                    " "
+                                    span class="pill pill-coral" { "revoked" }
+                                }
+                            }
+                            @if !d.revoked {
+                                form method="post" action="/devices/revoke" style="margin:0;" {
+                                    input type="hidden" name="device_id" value=(d.id);
+                                    button type="submit" style="background:transparent;border:1px solid #E4E4E7;color:#111111;padding:0.28rem 0.65rem;border-radius:6px;cursor:pointer;" {
+                                        "Revoke"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        section class="card" {
+            div class="section-head" {
                 span class="section-title" { "API & JSON Endpoints" }
                 span class="pill" { "Read-only" }
             }

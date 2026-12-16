@@ -203,6 +203,8 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/", get(dashboard::index))
         .route("/partials/events", get(dashboard::events_partial))
         .route("/settings/doomscroll", post(dashboard::update_doomscroll_settings))
+        .route("/devices/pair/start", post(dashboard::start_device_pairing))
+        .route("/devices/revoke", post(dashboard::revoke_device_handler))
         .route("/sleep/override", post(dashboard::update_sleep_override))
         .route("/v1/events", get(api::get_events))
         .route("/v1/devices", get(api::get_devices))
@@ -225,6 +227,7 @@ pub fn build_router(pool: SqlitePool) -> Router {
         .route("/assets/uPlot.iife.min.js", get(dashboard::uplot_js))
         .route("/assets/uPlot.min.css", get(dashboard::uplot_css))
         .route("/health", get(health))
+        .route("/v1/pair/claim", post(api::post_pair_claim))
         .route(
             "/v1/ingest",
             post(ingest::handle_ingest).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),

@@ -1,5 +1,6 @@
 package com.personaltelemetry.collector.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Visibility
@@ -57,7 +59,11 @@ import com.personaltelemetry.collector.health.BackgroundHealthReport
 import com.personaltelemetry.collector.health.HealthConnectStatus
 import com.personaltelemetry.collector.health.OneUiSettingsIntents
 import com.personaltelemetry.collector.health.StepsCollector
+import com.personaltelemetry.collector.network.IngestClient
+import com.personaltelemetry.collector.network.PairClaimResult
 import com.personaltelemetry.collector.network.TailnetUrlValidator
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.personaltelemetry.collector.sync.IngestSyncWorker
 import com.personaltelemetry.collector.ui.theme.StatusPill
 import com.personaltelemetry.collector.ui.theme.SurfaceCard
@@ -93,10 +99,48 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var urlInput by remember { mutableStateOf(app.settings.serverUrl) }
     var tokenInput by remember { mutableStateOf(app.settings.getDeviceToken()) }
+    var pairCodeInput by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf("") }
     var testSuccess by remember { mutableStateOf<Boolean?>(null) }
     var diagnosticsExpanded by remember { mutableStateOf(false) }
+
+    suspend fun claimAndSave(targetUrl: String, code: String) {
+        testSuccess = null
+        testResult = "Claiming pairing code…"
+        when (val res = app.ingestClient.claimPairingCode(targetUrl, code)) {
+            is PairClaimResult.Ok -> {
+                urlInput = targetUrl
+                tokenInput = res.response.bearerToken
+                pairCodeInput = ""
+                app.settings.serverUrl = targetUrl
+                app.settings.setDeviceToken(res.response.bearerToken)
+                app.settings.markConfiguredIfReady()
+                onConfigSaved()
+                testSuccess = true
+                testResult = "Paired as ${res.response.deviceName} (${res.response.tokenPrefix}…)"
+                onBanner("Paired device ${res.response.deviceName}")
+            }
+            is PairClaimResult.Error -> {
+                testSuccess = false
+                testResult = res.message
+            }
+        }
+    }
+
+    val qrScannerLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents ?: return@rememberLauncherForActivityResult
+        val parsed = IngestClient.parsePairingUri(contents)
+        if (parsed != null) {
+            urlInput = parsed.first
+            pairCodeInput = parsed.second
+            scope.launch { claimAndSave(parsed.first, parsed.second) }
+        } else {
+            pairCodeInput = contents.trim()
+            testSuccess = false
+            testResult = "Scanned code; enter Server URL above and tap Claim Code."
+        }
+    }
 
     val urlCheck = TailnetUrlValidator.validate(urlInput)
     val urlValid = TailnetUrlValidator.validate(diagnostics.serverUrl).valid
@@ -171,6 +215,46 @@ fun SettingsScreen(
 
             if (urlInput.isNotBlank() && !urlCheck.valid) {
                 Text(urlCheck.error, style = MaterialTheme.typography.bodySmall, color = TelemetryColors.Err)
+            }
+
+            OutlinedTextField(
+                value = pairCodeInput,
+                onValueChange = { pairCodeInput = it },
+                label = { Text("Pairing Code (KAIRO-XXXX-XXXX)") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = {
+                        val opts = ScanOptions().apply {
+                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            setPrompt("Scan Kairo pairing QR from Settings → Devices")
+                            setBeepEnabled(false)
+                            setOrientationLocked(false)
+                        }
+                        qrScannerLauncher.launch(opts)
+                    },
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(6.dp))
+                    Text("Scan QR")
+                }
+                Button(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    enabled = urlInput.isNotBlank() && pairCodeInput.isNotBlank(),
+                    onClick = { scope.launch { claimAndSave(urlInput, pairCodeInput) } },
+                ) {
+                    Text("Claim Code")
+                }
             }
 
             Button(

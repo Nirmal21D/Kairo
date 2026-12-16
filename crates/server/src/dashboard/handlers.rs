@@ -4,10 +4,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use maud::{DOCTYPE, html};
+use maud::{DOCTYPE, PreEscaped, html};
+use qrcode::{QrCode, render::svg};
 use serde::Deserialize;
 use sqlx::SqlitePool;
-use telemetry_core::PROJECT_NAME;
+use telemetry_core::{DeviceKind, PROJECT_NAME};
 
 use super::{
     BASE_CSS, HTMX_JS, UPLOT_CSS, UPLOT_JS, health, navigation, overview, settings, timeline,
@@ -483,6 +484,146 @@ pub(crate) async fn update_doomscroll_settings(
             )
                 .into_response()
         })?;
+    Ok(Redirect::to("/?tab=settings"))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PairStartForm {
+    device_name: String,
+    device_kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RevokeDeviceForm {
+    device_id: String,
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn resolve_hub_url(headers: &HeaderMap) -> String {
+    if let Ok(url) = std::env::var("KAIRO_PUBLIC_URL") {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8080");
+    format!("{proto}://{host}")
+}
+
+/// `POST /devices/pair/start` — generates a 10-minute single-use pairing code and inline QR SVG.
+pub(crate) async fn start_device_pairing(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Form(form): Form<PairStartForm>,
+) -> Result<Html<String>, Response> {
+    verify_same_origin(&headers)?;
+    let kind = match form.device_kind.trim().to_ascii_lowercase().as_str() {
+        "laptop" => DeviceKind::Laptop,
+        "phone" => DeviceKind::Phone,
+        _ => return Err((StatusCode::BAD_REQUEST, "device_kind must be laptop or phone").into_response()),
+    };
+    let created = crate::devices::create_pairing_code(
+        &pool,
+        &form.device_name,
+        kind,
+        crate::devices::PAIRING_CODE_TTL_MS,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("could not create pairing code: {e}")).into_response())?;
+
+    let hub_url = resolve_hub_url(&headers);
+    let pair_uri = format!(
+        "kairo://pair?url={}&code={}",
+        percent_encode(&hub_url),
+        percent_encode(&created.code)
+    );
+    let qr_svg = QrCode::new(pair_uri.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .min_dimensions(192, 192)
+                .dark_color(svg::Color("#111111"))
+                .light_color(svg::Color("#ffffff"))
+                .build()
+        })
+        .unwrap_or_default();
+
+    let page = html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { (PROJECT_NAME) " — Pair Device" }
+                style { (PreEscaped(BASE_CSS)) }
+            }
+            body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:1.5rem;background:var(--bg,#FAFAFA);" {
+                section class="card" style="max-width:460px;width:100%;display:grid;gap:1rem;text-align:center;" {
+                    div class="section-head" {
+                        span class="section-title" { "Pair " (created.device_name) }
+                        span class="pill pill-accent" { (created.device_kind.as_str()) " · 10m TTL" }
+                    }
+                    @if !qr_svg.is_empty() {
+                        div style="display:flex;justify-content:center;padding:0.75rem;background:#ffffff;border:1px solid #E4E4E7;border-radius:12px;" {
+                            (PreEscaped(qr_svg))
+                        }
+                    }
+                    div {
+                        div class="cov-meta" style="margin-bottom:0.25rem;" { "Single-use pairing code" }
+                        code style="display:inline-block;font-size:1.35rem;font-weight:700;letter-spacing:0.08em;padding:0.5rem 0.9rem;border-radius:10px;background:#F4F4F5;border:1px solid #E4E4E7;color:#111111;" {
+                            (created.code)
+                        }
+                    }
+                    div class="cov-meta" style="text-align:left;background:#F4F4F5;padding:0.65rem 0.8rem;border-radius:10px;font-family:monospace;font-size:0.78rem;overflow-x:auto;" {
+                        "telemetry-agent pair --server-url " (hub_url) " --code " (created.code)
+                    }
+                    div style="display:flex;justify-content:center;gap:0.6rem;" {
+                        a class="btn-primary" href="/?tab=settings" style="text-decoration:none;padding:0.55rem 1rem;border-radius:8px;background:#2563EB;color:#ffffff;font-weight:600;" {
+                            "Done · Back to Settings"
+                        }
+                    }
+                }
+            }
+        }
+    };
+    Ok(Html(page.into_string()))
+}
+
+/// `POST /devices/revoke` — revokes an active device without deleting its historical events.
+pub(crate) async fn revoke_device_handler(
+    State(pool): State<SqlitePool>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeDeviceForm>,
+) -> Result<Redirect, Response> {
+    verify_same_origin(&headers)?;
+    let target = form.device_id.trim();
+    if target.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "missing device_id").into_response());
+    }
+    crate::devices::revoke_device(&pool, target)
+        .await
+        .map_err(internal_err)?;
     Ok(Redirect::to("/?tab=settings"))
 }
 

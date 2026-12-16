@@ -53,6 +53,26 @@ data class ConnectionTestResult(
     val message: String,
 )
 
+@Serializable
+data class PairClaimRequestDto(
+    val code: String,
+    @SerialName("device_name") val deviceName: String? = null,
+)
+
+@Serializable
+data class PairClaimResponseDto(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_kind") val deviceKind: String = "phone",
+    @SerialName("bearer_token") val bearerToken: String,
+    @SerialName("token_prefix") val tokenPrefix: String,
+)
+
+sealed interface PairClaimResult {
+    data class Ok(val response: PairClaimResponseDto) : PairClaimResult
+    data class Error(val message: String) : PairClaimResult
+}
+
 class IngestClient(
     private val allowLoopbackForTests: Boolean = false,
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -191,7 +211,69 @@ class IngestClient(
         }
     }
 
+    suspend fun claimPairingCode(
+        rawServerUrl: String,
+        code: String,
+        deviceName: String? = null,
+    ): PairClaimResult = withContext(Dispatchers.IO) {
+        val urlCheck = TailnetUrlValidator.validate(rawServerUrl, allowLoopbackForTests)
+        if (!urlCheck.valid) {
+            return@withContext PairClaimResult.Error(urlCheck.error)
+        }
+        val cleanCode = code.trim()
+        if (cleanCode.isEmpty()) {
+            return@withContext PairClaimResult.Error("Pairing code is empty.")
+        }
+        val bodyStr = json.encodeToString(
+            PairClaimRequestDto.serializer(),
+            PairClaimRequestDto(code = cleanCode, deviceName = deviceName?.trim()?.takeIf { it.isNotEmpty() }),
+        )
+        val req = Request.Builder()
+            .url("${urlCheck.normalizedUrl}/v1/pair/claim")
+            .header("User-Agent", "personal-telemetry-android/0.4")
+            .post(bodyStr.toRequestBody(JSON_MEDIA))
+            .build()
+        try {
+            http.newCall(req).execute().use { resp ->
+                val respText = resp.body?.string().orEmpty()
+                if (resp.code in 200..299) {
+                    val parsed = json.decodeFromString(PairClaimResponseDto.serializer(), respText)
+                    PairClaimResult.Ok(parsed)
+                } else {
+                    PairClaimResult.Error("HTTP ${resp.code}: ${respText.ifBlank { "pairing failed" }}")
+                }
+            }
+        } catch (e: Exception) {
+            PairClaimResult.Error("network error: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        /** Parses `kairo://pair?url=<hub_url>&code=<pairing_code>` QR payloads. */
+        fun parsePairingUri(raw: String): Pair<String, String>? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("kairo://pair", ignoreCase = true)) return null
+            return try {
+                val uri = java.net.URI(trimmed)
+                val query = uri.rawQuery ?: return null
+                var url: String? = null
+                var code: String? = null
+                for (part in query.split('&')) {
+                    val idx = part.indexOf('=')
+                    if (idx <= 0) continue
+                    val k = java.net.URLDecoder.decode(part.substring(0, idx), "UTF-8")
+                    val v = java.net.URLDecoder.decode(part.substring(idx + 1), "UTF-8")
+                    when (k) {
+                        "url" -> url = v
+                        "code" -> code = v
+                    }
+                }
+                if (!url.isNullOrBlank() && !code.isNullOrBlank()) url.trim() to code.trim() else null
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

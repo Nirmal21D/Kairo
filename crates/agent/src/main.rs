@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::Client;
 use telemetry_core::{DEFAULT_IDLE_THRESHOLD_SECS, logging::RotatingFile};
 use tracing_subscriber::EnvFilter;
@@ -28,6 +28,9 @@ use crate::{
 #[derive(Parser)]
 #[command(name = "telemetry-agent", about = "Kairo laptop agent")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<AgentCommand>,
+
     /// Base URL of the Kairo server (e.g. http://100.64.0.1:8080).
     #[arg(long, env = "TELEMETRY_SERVER_URL")]
     server_url: Option<String>,
@@ -109,6 +112,28 @@ struct Cli {
     /// Localhost bind address for optional MV3 browser-domain-hint POSTs (set to "off" to disable).
     #[arg(long, env = "TELEMETRY_BROWSER_HINT_ADDR", default_value = "127.0.0.1:47821")]
     browser_hint_addr: String,
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Pair this laptop with a Kairo server using a single-use pairing code.
+    Pair {
+        /// Base URL of the Kairo server (e.g. http://100.64.0.1:8080).
+        #[arg(long)]
+        server_url: String,
+        /// Single-use pairing code (e.g. KAIRO-XXXX-XXXX).
+        #[arg(long)]
+        code: String,
+        /// Optional device name override.
+        #[arg(long)]
+        device_name: Option<String>,
+        /// Where to save the issued bearer token (defaults to %LOCALAPPDATA%\PersonalTelemetryHub\agent-token.txt).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Optional agent.env file to update with TELEMETRY_SERVER_URL and TELEMETRY_AGENT_TOKEN_FILE.
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -203,9 +228,98 @@ fn ensure_console_attached() {
 #[cfg(not(windows))]
 fn ensure_console_attached() {}
 
+#[derive(serde::Deserialize)]
+struct PairClaimResponse {
+    device_id: String,
+    device_name: String,
+    bearer_token: String,
+    token_prefix: String,
+}
+
+fn upsert_env_file(path: &Path, server_url: &str, token_file: &Path) -> std::io::Result<()> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut saw_url = false;
+    let mut saw_tok = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("TELEMETRY_SERVER_URL=") {
+            lines.push(format!("TELEMETRY_SERVER_URL={server_url}"));
+            saw_url = true;
+        } else if trimmed.starts_with("TELEMETRY_AGENT_TOKEN_FILE=") {
+            lines.push(format!("TELEMETRY_AGENT_TOKEN_FILE={}", token_file.display()));
+            saw_tok = true;
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    if !saw_url {
+        lines.push(format!("TELEMETRY_SERVER_URL={server_url}"));
+    }
+    if !saw_tok {
+        lines.push(format!("TELEMETRY_AGENT_TOKEN_FILE={}", token_file.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{}\n", lines.join("\n")))
+}
+
+async fn run_pair_command(
+    server_url: String,
+    code: String,
+    device_name: Option<String>,
+    token_file: Option<PathBuf>,
+    env_file: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let base = server_url.trim().trim_end_matches('/').to_owned();
+    let claim_url = format!("{base}/v1/pair/claim");
+    let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let payload = serde_json::json!({
+        "code": code.trim(),
+        "device_name": device_name,
+    });
+    let resp = client.post(&claim_url).json(&payload).send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(format!("pairing failed ({status}): {body}").into());
+    }
+    let claimed: PairClaimResponse = serde_json::from_str(&body)?;
+
+    let data_dir = default_agent_data_dir();
+    let token_path = token_file.unwrap_or_else(|| data_dir.join("agent-token.txt"));
+    if let Some(parent) = token_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&token_path, format!("{}\n", claimed.bearer_token))?;
+
+    let env_path = env_file.unwrap_or_else(|| data_dir.join("agent.env"));
+    upsert_env_file(&env_path, &base, &token_path)?;
+
+    println!(
+        "Paired device '{}' ({}, token {}...).",
+        claimed.device_name, claimed.device_id, claimed.token_prefix
+    );
+    println!("Token saved to {}", token_path.display());
+    println!("Agent config updated at {}", env_path.display());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cli = Cli::parse();
+    if let Some(AgentCommand::Pair {
+        server_url,
+        code,
+        device_name,
+        token_file,
+        env_file,
+    }) = cli.command
+    {
+        ensure_console_attached();
+        return run_pair_command(server_url, code, device_name, token_file, env_file).await;
+    }
 
     let mirror_console = cli.console || cli.dry_run || cfg!(debug_assertions);
     if cli.console || cli.dry_run {

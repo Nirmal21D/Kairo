@@ -139,6 +139,7 @@ dependencies {
 
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.health.connect)
+    implementation(libs.zxing.android.embedded)
     implementation(libs.okhttp)
     implementation(libs.kotlinx.serialization.json)
 

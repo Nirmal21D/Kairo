@@ -9,6 +9,7 @@ use sqlx::SqlitePool;
 
 use crate::{
     analytics::{self, AnalyticsQuery, AnalyticsSummaryResponse},
+    devices,
     doomscroll::{self, DoomscrollQuery, DoomscrollResponse},
     queries::{
         self, ConnectorView, CoverageQuery, CoverageView, DeviceView, EventQuery, EventView,
@@ -148,6 +149,84 @@ pub async fn get_analytics(
     )
     .await?;
     Ok(Json(summary))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PairClaimRequest {
+    pub code: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+fn check_pair_rate_limit(client_key: &str) -> bool {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    const WINDOW_MS: i64 = 60_000;
+    const MAX_ATTEMPTS: usize = 20;
+
+    static BUCKETS: OnceLock<Mutex<HashMap<String, Vec<i64>>>> = OnceLock::new();
+    let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = devices::now_utc_ms();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = guard.entry(client_key.to_owned()).or_default();
+    entries.retain(|ts| now.saturating_sub(*ts) < WINDOW_MS);
+    if entries.len() >= MAX_ATTEMPTS {
+        return false;
+    }
+    entries.push(now);
+    true
+}
+
+/// `POST /v1/pair/claim` — public, rate-limited endpoint that exchanges a single-use pairing code for a device bearer token.
+pub async fn post_pair_claim(
+    State(pool): State<SqlitePool>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<PairClaimRequest>,
+) -> Response {
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("direct")
+        .to_owned();
+    if !check_pair_rate_limit(&client_key) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many pairing attempts; try again in a minute" })),
+        )
+            .into_response();
+    }
+
+    match devices::claim_pairing_code(&pool, &req.code, req.device_name.as_deref()).await {
+        Ok(claimed) => (StatusCode::OK, Json(claimed)).into_response(),
+        Err(devices::PairClaimError::AlreadyUsed) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "pairing code has already been used" })),
+        )
+            .into_response(),
+        Err(devices::PairClaimError::InvalidOrExpired) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid or expired pairing code" })),
+        )
+            .into_response(),
+        Err(devices::PairClaimError::InvalidDeviceName) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid device name" })),
+        )
+            .into_response(),
+        Err(devices::PairClaimError::Internal(err)) => {
+            tracing::error!(error = %err, "pairing claim failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal server error" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +472,51 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["error"], "internal server error");
         assert!(!body.contains("PoolClosed"));
+
+        cleanup(pool, path).await;
+    }
+
+    #[tokio::test]
+    async fn pair_claim_endpoint_is_public_and_single_use() {
+        let (app, pool, path) = setup_app("pair_claim_api").await;
+        let created = devices::create_pairing_code(
+            &pool,
+            "my-phone",
+            DeviceKind::Phone,
+            devices::PAIRING_CODE_TTL_MS,
+        )
+        .await
+        .unwrap();
+
+        let claim_body = serde_json::json!({
+            "code": created.code,
+            "device_name": "a33-paired"
+        })
+        .to_string();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/pair/claim")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(claim_body.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["device_name"], "a33-paired");
+        assert_eq!(parsed["device_kind"], "phone");
+        assert!(parsed["bearer_token"].as_str().unwrap().starts_with("pth_"));
+
+        // Second claim returns 409 Conflict.
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/pair/claim")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(claim_body))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
 
         cleanup(pool, path).await;
     }

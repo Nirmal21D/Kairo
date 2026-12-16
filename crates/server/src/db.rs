@@ -230,6 +230,7 @@ mod tests {
                 "doomscroll_config",
                 "event_rollups",
                 "events",
+                "pairing_codes",
                 "raw_events",
                 "sleep_overrides"
             ]

@@ -9,8 +9,8 @@ mod settings;
 mod timeline;
 
 pub(crate) use handlers::{
-    events_partial, htmx_js, index, update_doomscroll_settings, update_sleep_override, uplot_css,
-    uplot_js,
+    events_partial, htmx_js, index, revoke_device_handler, start_device_pairing,
+    update_doomscroll_settings, update_sleep_override, uplot_css, uplot_js,
 };
 
 /// Vendored pre-built htmx 2.0.4 and uPlot 1.6.31 embedded in the server binary (no CDN).
