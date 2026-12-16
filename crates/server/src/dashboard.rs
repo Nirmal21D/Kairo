@@ -358,6 +358,24 @@ mod tests {
         assert!(fresh_html.contains("2h ago"));
         assert!(fresh_html.contains("mode verify"));
         assert!(fresh_html.contains("verified"));
+        assert!(fresh_html.contains("Local C: only"));
+
+        let offdrive_ok = super::health::parse_backup_marker_str(
+            r#"{"timestamp_utc_ms":1796076000000,"mode":"daily","verified":false,"secondary_configured":true,"secondary_ok":true}"#,
+        )
+        .expect("valid off-drive ok marker json");
+        let offdrive_ok_html =
+            super::health::render_backup_status(Some(&offdrive_ok), now_ms).into_string();
+        assert!(offdrive_ok_html.contains("Off-drive OK"));
+
+        let offdrive_fail = super::health::parse_backup_marker_str(
+            r#"{"timestamp_utc_ms":1796076000000,"mode":"daily","verified":false,"secondary_configured":true,"secondary_ok":false}"#,
+        )
+        .expect("valid off-drive fail marker json");
+        let offdrive_fail_html =
+            super::health::render_backup_status(Some(&offdrive_fail), now_ms).into_string();
+        assert!(offdrive_fail_html.contains("Off-drive failed"));
+        assert!(offdrive_fail_html.contains("pill-coral"));
 
         let stale_marker = super::health::parse_backup_marker_str(
             r#"{"timestamp_utc_ms":1795900000000,"mode":"daily","verified":false}"#,

@@ -59,13 +59,20 @@ function Write-BackupLog {
 }
 
 function Write-BackupMarker {
-    param([string]$Mode, [bool]$Verified)
+    param(
+        [string]$Mode,
+        [bool]$Verified,
+        [bool]$SecondaryConfigured = $false,
+        [bool]$SecondaryOk = $false
+    )
     $markerFile = Join-Path $dataDir "last-backup-ok.json"
     $tmpFile = "$markerFile.tmp"
     $payload = @{
-        timestamp_utc_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        mode             = $Mode
-        verified         = $Verified
+        timestamp_utc_ms     = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        mode                 = $Mode
+        verified             = $Verified
+        secondary_configured = $SecondaryConfigured
+        secondary_ok         = $SecondaryOk
     } | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($tmpFile, $payload, [System.Text.UTF8Encoding]::new($false))
     Move-Item -Path $tmpFile -Destination $markerFile -Force
@@ -175,6 +182,9 @@ try {
         throw "Restic repository path '$repo' does not exist or has not been initialized with 'restic init'."
     }
 
+    $secondaryRepo = if ($cfg["RESTIC_SECONDARY_REPO"]) { $cfg["RESTIC_SECONDARY_REPO"].Trim() } else { "" }
+    $secondaryConfigured = -not [string]::IsNullOrWhiteSpace($secondaryRepo)
+
     if ($Verify) {
         Write-BackupLog "Starting weekly integrity verify for restic repository '$repo'..."
         Invoke-Restic -Exe $resticExe -ResticArgs @("check", "--read-data-subset=10%")
@@ -198,7 +208,15 @@ try {
                 throw "telemetry-server verify failed on restored DB (exit $vCode)"
             }
             Write-BackupLog "Weekly backup restore & integrity verification PASSED."
-            Write-BackupMarker -Mode "verify" -Verified $true
+            $prevSecondaryOk = $false
+            $markerPath = Join-Path $dataDir "last-backup-ok.json"
+            if ($secondaryConfigured -and (Test-Path $markerPath)) {
+                try {
+                    $prev = Get-Content -Path $markerPath -Raw | ConvertFrom-Json
+                    $prevSecondaryOk = [bool]$prev.secondary_ok
+                } catch {}
+            }
+            Write-BackupMarker -Mode "verify" -Verified $true -SecondaryConfigured $secondaryConfigured -SecondaryOk $prevSecondaryOk
         }
         finally {
             Remove-RestoreVerifyDirectory -Directory $restoreDir -StagingDirectory $stagingDir
@@ -234,7 +252,49 @@ try {
             "--prune"
         )
         Write-BackupLog "Daily backup completed successfully."
-        Write-BackupMarker -Mode "daily" -Verified $false
+        $secondaryOk = $false
+        if ($secondaryConfigured) {
+            $secondaryPwFile = if ($cfg["RESTIC_SECONDARY_PASSWORD_FILE"] -and -not [string]::IsNullOrWhiteSpace($cfg["RESTIC_SECONDARY_PASSWORD_FILE"])) {
+                $cfg["RESTIC_SECONDARY_PASSWORD_FILE"].Trim()
+            } else {
+                $pwFile
+            }
+            try {
+                if ($secondaryRepo -match "^[A-Za-z]:[\\/]" -or $secondaryRepo -match "^\\\\") {
+                    $secQualifier = Split-Path -Path $secondaryRepo -Qualifier -ErrorAction SilentlyContinue
+                    if ($secQualifier -and -not (Test-Path "$secQualifier\")) {
+                        throw "Secondary backup destination drive '$secQualifier' is not mounted/connected."
+                    }
+                    if (-not (Test-Path $secondaryRepo)) {
+                        throw "Secondary restic repository path '$secondaryRepo' does not exist or has not been initialized."
+                    }
+                }
+                $env:RESTIC_REPOSITORY = $secondaryRepo
+                $env:RESTIC_PASSWORD_FILE = $secondaryPwFile
+                Write-BackupLog "Backing up snapshot to secondary off-drive restic repository '$secondaryRepo'..."
+                Invoke-Restic -Exe $resticExe -ResticArgs @(
+                    "backup", "--stdin-from-command", "--stdin-filename", "telemetry-snapshot.db",
+                    "--tag", "telemetry-hub", "--", "cmd.exe", "/c", "type", $snapshotPath
+                )
+                Invoke-Restic -Exe $resticExe -ResticArgs @(
+                    "forget", "--tag", "telemetry-hub",
+                    "--keep-daily", $keepDaily,
+                    "--keep-weekly", $keepWeekly,
+                    "--keep-monthly", $keepMonthly,
+                    "--prune"
+                )
+                $secondaryOk = $true
+                Write-BackupLog "Secondary off-drive backup completed successfully."
+            }
+            catch {
+                Write-BackupLog -Message "Secondary off-drive backup failed (primary C: backup succeeded): $($_.Exception.Message)" -Level "WARN"
+            }
+            finally {
+                $env:RESTIC_REPOSITORY = $repo
+                $env:RESTIC_PASSWORD_FILE = $pwFile
+            }
+        }
+        Write-BackupMarker -Mode "daily" -Verified $false -SecondaryConfigured $secondaryConfigured -SecondaryOk $secondaryOk
         try {
             Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction Stop
             Write-BackupLog "Removed the plaintext staging snapshot after the encrypted backup completed."

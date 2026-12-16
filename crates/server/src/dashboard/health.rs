@@ -13,6 +13,10 @@ pub(super) struct BackupMarker {
     mode: Option<String>,
     #[serde(default)]
     verified: bool,
+    #[serde(default)]
+    secondary_configured: bool,
+    #[serde(default)]
+    secondary_ok: bool,
 }
 
 fn backup_marker_path() -> Option<std::path::PathBuf> {
@@ -46,15 +50,24 @@ pub(super) fn render_backup_status(marker: Option<&BackupMarker>, now_ms: i64) -
     const STALE_AFTER_MS: i64 = 36 * 3_600_000;
     html! {
         div class="doom-session" {
-            div style="display:flex;justify-content:space-between;align-items:center;" {
+            div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;flex-wrap:wrap;" {
                 strong { "Last backup" }
-                @if let Some(m) = marker {
-                    @let fresh = now_ms.saturating_sub(m.timestamp_utc_ms) <= STALE_AFTER_MS;
-                    span class=(if fresh { "pill pill-accent" } else { "pill pill-amber" }) {
-                        (format_relative_age(now_ms, m.timestamp_utc_ms))
+                div style="display:flex;gap:0.35rem;flex-wrap:wrap;" {
+                    @if let Some(m) = marker {
+                        @let fresh = now_ms.saturating_sub(m.timestamp_utc_ms) <= STALE_AFTER_MS;
+                        span class=(if fresh { "pill pill-accent" } else { "pill pill-amber" }) {
+                            (format_relative_age(now_ms, m.timestamp_utc_ms))
+                        }
+                        @if m.secondary_ok {
+                            span class="pill pill-accent" { "Off-drive OK" }
+                        } @else if m.secondary_configured {
+                            span class="pill pill-coral" { "Off-drive failed" }
+                        } @else {
+                            span class="pill pill-amber" { "Local C: only" }
+                        }
+                    } @else {
+                        span class="pill pill-amber" { "no marker" }
                     }
-                } @else {
-                    span class="pill pill-amber" { "no marker" }
                 }
             }
             @if let Some(m) = marker {

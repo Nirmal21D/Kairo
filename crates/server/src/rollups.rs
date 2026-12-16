@@ -216,6 +216,7 @@ pub async fn prune_old_system_samples_at(
 /// Refreshes `event_rollups` once at startup and every 24h in the background until shutdown.
 pub fn spawn_periodic_rollups(
     pool: SqlitePool,
+    auto_prune_days: Option<i64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -227,8 +228,18 @@ pub fn spawn_periodic_rollups(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    if let Err(err) = rebuild_rollups(&pool).await {
-                        tracing::warn!(error = %err, "periodic rollup refresh failed");
+                    match rebuild_rollups(&pool).await {
+                        Ok(_) => {
+                            if let Some(days) = auto_prune_days.filter(|d| *d > 0) {
+                                match prune_old_system_samples(&pool, days, false).await {
+                                    Ok(report) => tracing::info!(days, ?report, "auto-pruned old system_sample events"),
+                                    Err(err) => tracing::warn!(days, error = %err, "auto-prune failed"),
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "periodic rollup refresh failed");
+                        }
                     }
                 }
                 res = shutdown_rx.changed() => {

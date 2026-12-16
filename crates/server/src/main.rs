@@ -836,7 +836,15 @@ async fn run_server(
         Err(err) => return Err(err.into()),
     };
 
-    let rollup_handle = rollups::spawn_periodic_rollups(pool.clone(), shutdown_rx.clone());
+    let auto_prune_days = std::env::var("KAIRO_AUTO_PRUNE_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|d| *d > 0);
+    if let Some(days) = auto_prune_days {
+        tracing::info!(days, "automated system_sample pruning enabled");
+    }
+    let rollup_handle =
+        rollups::spawn_periodic_rollups(pool.clone(), auto_prune_days, shutdown_rx.clone());
 
     let app = build_router(pool);
     tracing::info!(%addr, "listening");
