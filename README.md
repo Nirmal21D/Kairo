@@ -44,7 +44,13 @@ flowchart LR
   AQ -->|Tailscale| API
 ```
 
-Collectors queue events locally and retry uploads when the hub is reachable. The server validates incoming event metadata, stores raw uploads separately from normalized timeline events, and derives coverage and rollups from that data.
+Collectors queue events locally (`(epoch, seq)` monotonic IDs) and retry uploads when the hub is reachable. The server validates incoming event metadata against a strict allow-list, stores raw uploads separately from normalized timeline events, and derives sleep, coverage, cross-signal analytics, and rollups retroactively.
+
+### Key engineering choices
+- **Immutable events + server-side derivation:** Keeping raw events untouched lets Kairo evolve heuristics (sleep-gap bridging, idle-screen confirmation overrides, asleep-listen tagging) and recompute history cleanly.
+- **Idempotent `(epoch, seq)` ingestion:** Retries never duplicate rows, app reinstalls mint a fresh `epoch`, and quarantined `400` payloads never block valid batches.
+- **Self-hosted UI in one binary:** `htmx` and `uPlot` are vendored into the Rust server (`include_str!`), so the Tailscale dashboard works offline with zero external CDNs.
+- **WAL snapshots & `VACUUM` on purge:** Scheduled backups copy a WAL-safe SQLite snapshot before Restic encryption, and `purge-app --yes` runs `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` so redacted strings do not linger in freed pages.
 
 ## What you can do with it
 
@@ -153,6 +159,28 @@ cargo run -p telemetry-server -- --db-path .\snapshot.db verify
 ```
 
 Provisioning a device prints its bearer token once. Store it directly in the intended secure location. Never commit it or paste it into logs or transcripts.
+
+## What is done
+
+- **Web dashboard (Charcoal, Off-White & Electric Blue):** 12-column Bento Grid with `15s` smart HTMX auto-refresh (pauses while typing or inspecting drawers), custom-tooltip **24-Hour Rhythm** swimlane, **Total Screen & Focus**, **Device Split**, **Top Used Apps** (`Laptop | Phone | Domains`), **Cross-Signal Patterns & 14-Day Baselines**, and an interactive **uPlot** dual CPU + GPU chart.
+- **Android app (Warm Espresso & Tangerine):** Adaptive Light/Dark Material 3 Compose app with **Hero Screen Time Ring**, **Hourly Activity Bar Chart**, `UsageStatsManager` + broadcast screen reconciliation, `ApplicationInfo.category`, device context flags, Health Connect (steps, distance, calories, exercise, sleep), Room queue, and `WorkManager` sync.
+- **Windows laptop agent:** Foreground `.exe` tracking, active input/idle/power detection, dynamic NVIDIA NVML GPU stats, WASAPI per-app audio attribution, and optional MV3 browser-domain extension (`127.0.0.1:47821`).
+- **Pull connectors & operations:** Optional ListenBrainz, GitHub (`code_activity`), and Google Calendar ICS (`calendar_block`) pollers, safe 30-day `prune`, `purge-app --yes`, and Restic WAL-snapshot backups with dashboard freshness badge.
+
+## What we lack & current limits
+
+- **App-level dashboard/API auth:** `/v1/ingest` requires a hashed device bearer token, while `/`, `/v1/*`, and `/settings/*` currently rely on Tailscale/private-network isolation rather than user login.
+- **Off-drive backups by default:** The Windows Restic repository is configured on `C:` alongside `telemetry.db`; an external drive or remote target is needed for full disk-failure protection.
+- **Automated retention & one-click onboarding:** `telemetry-server prune` is manual (`--yes`), and first-time setup requires CLI device provisioning + manual Tailscale URL/token entry (QR pairing is planned).
+- **Platform gaps:** Linux server/desktop agent, macOS/iOS clients, and public release signing are not yet implemented.
+
+## What we are planning
+
+1. **Near term:** Dashboard & read-API authentication, QR-code device pairing, scheduled `system_sample` pruning, and Linux server packaging/systemd units.
+2. **Medium term:** Linux Wayland/X11 desktop collector and off-host encrypted backup targets.
+3. **Long term:** Richer cross-signal modeling and local-only summary insights.
+
+See [future.md](future.md) for the full prioritized roadmap.
 
 ## Data durability and current limits
 
