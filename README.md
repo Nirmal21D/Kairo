@@ -23,7 +23,7 @@ Kairo collects selected device activity, stores it in a SQLite database you cont
 
 **Name note:** Kairo is the product name. The command and crate are still named `telemetry-server`, and examples use `telemetry.db`; those technical identifiers remain stable for existing scripts and installations.
 
-> **Current setup:** Kairo needs a computer running the server and a private network connection through Tailscale. Setup still involves manual steps; guided setup and simpler device pairing are planned in [future.md](future.md).
+> **Current setup:** Kairo runs on a Windows host over Tailscale with owner authentication, a one-command Windows bootstrapper ([`scripts/setup-kairo.ps1`](scripts/setup-kairo.ps1)), and QR / pairing-code enrollment for phones and laptops. Linux server support is planned next in [future.md](future.md).
 >
 > **Transparency note:** Kairo was designed, built, and iterated with AI coding assistance.
 
@@ -144,7 +144,7 @@ Linux support has two distinct parts: running the server and collecting desktop 
 
 | **Working today** | **Next up** | **Later, if it proves useful** |
 |---|---|---|
-| Windows + Android collection, personal hub, dashboard | Guided setup, QR pairing, safer release packaging, Linux server | Linux desktop agent, hosted option, new integrations and local-model analytics |
+| Windows + Android collection, owner auth, QR pairing, Windows bootstrapper, CI/release workflows | Linux server packaging, optional off-drive/cloud backup setup | Linux desktop agent, hosted option, new integrations and local-model analytics |
 
 ## Build from source
 
@@ -184,31 +184,31 @@ Provisioning a device prints its bearer token once. Store it directly in the int
 ## What is done
 
 - **Web dashboard (Charcoal, Off-White & Electric Blue):** 12-column Bento Grid with `15s` smart HTMX auto-refresh (pauses while typing or inspecting drawers), custom-tooltip **24-Hour Rhythm** swimlane, **Total Screen & Focus**, **Device Split**, **Top Used Apps** (`Laptop | Phone | Domains`), **Cross-Signal Patterns & 14-Day Baselines**, and an interactive **uPlot** dual CPU + GPU chart.
+- **Dashboard & API security:** Salted owner password login (`telemetry-server set-password`, `HttpOnly` HMAC `kairo_session` cookie) and opt-in loopback-enforced `KAIRO_TRUST_TAILSCALE_SERVE=true` header auth protecting `/`, `/v1/*`, `/settings/*`, and `/sleep/*`, alongside per-device SHA-256 bearer tokens on `/v1/ingest`.
+- **QR & pairing-code enrollment:** 10-minute single-use `KAIRO-XXXX-XXXX` codes + inline SVG QR (`POST /devices/pair/start` -> rate-limited `POST /v1/pair/claim`), `telemetry-agent pair` CLI, Android **Scan QR / Claim Code** in Settings, and a 4-step Android first-run Setup Wizard.
 - **Android app (Warm Espresso & Tangerine):** Adaptive Light/Dark Material 3 Compose app with **Hero Screen Time Ring**, **Hourly Activity Bar Chart**, `UsageStatsManager` + broadcast screen reconciliation, `ApplicationInfo.category`, device context flags, Health Connect (steps, distance, calories, exercise, sleep), Room queue, and `WorkManager` sync.
-- **Windows laptop agent:** Foreground `.exe` tracking, active input/idle/power detection, dynamic NVIDIA NVML GPU stats, WASAPI per-app audio attribution, and optional MV3 browser-domain extension (`127.0.0.1:47821`).
-- **Pull connectors & operations:** Optional ListenBrainz, GitHub (`code_activity`), and Google Calendar ICS (`calendar_block`) pollers, safe 30-day `prune`, `purge-app --yes`, and Restic WAL-snapshot backups with dashboard freshness badge.
+- **Windows laptop agent & bootstrapper:** Foreground `.exe` tracking, active input/idle/power detection, dynamic NVIDIA NVML GPU stats, WASAPI per-app audio attribution, optional MV3 browser-domain extension (`127.0.0.1:47821`), and unified [`scripts/setup-kairo.ps1`](scripts/setup-kairo.ps1) installer.
+- **Pull connectors, durability & CI/CD:** Optional ListenBrainz, GitHub (`code_activity`), and Google Calendar ICS (`calendar_block`) pollers; opt-in `KAIRO_AUTO_PRUNE_DAYS` rolling pruning; Restic WAL-snapshot backups with optional `RESTIC_SECONDARY_REPO` off-drive mirror + Health & Sync status pills; and GitHub Actions CI + `v*` tag release workflows (`.github/workflows/`).
 
 ## What we lack & current limits
 
-- **App-level dashboard/API auth:** `/v1/ingest` requires a hashed device bearer token, while `/`, `/v1/*`, and `/settings/*` currently rely on Tailscale/private-network isolation rather than user login.
-- **Off-drive backups by default:** The Windows Restic repository is configured on `C:` alongside `telemetry.db`; an external drive or remote target is needed for full disk-failure protection.
-- **Automated retention & one-click onboarding:** `telemetry-server prune` is manual (`--yes`), and first-time setup requires CLI device provisioning + manual Tailscale URL/token entry (QR pairing is planned).
-- **Platform gaps:** Linux server/desktop agent, macOS/iOS clients, and public release signing are not yet implemented.
+- **Platform gaps:** Linux server packaging (`systemd` units), Linux Wayland/X11 desktop collector, and macOS/iOS clients are not yet implemented.
+- **Default off-drive & release signing config:** `RESTIC_SECONDARY_REPO` is opt-in (configure an external drive or `rclone:` target in `backup.env` to protect against `C:` drive loss), and release APK signing in CI requires setting `ANDROID_KEYSTORE_*` repository secrets.
 
 ## What we are planning
 
-1. **Near term:** Dashboard & read-API authentication, QR-code device pairing, scheduled `system_sample` pruning, and Linux server packaging/systemd units.
-2. **Medium term:** Linux Wayland/X11 desktop collector and off-host encrypted backup targets.
-3. **Long term:** Richer cross-signal modeling and local-only summary insights.
+1. **Near term:** Linux server packaging (`systemd` units + migration verification) and Wayland/X11 desktop activity research.
+2. **Medium term:** Linux desktop collector and richer cross-signal modeling.
+3. **Long term:** Local-only summary insights and optional self-hosted/multi-user polish.
 
 See [future.md](future.md) for the full prioritized roadmap.
 
 ## Data durability and current limits
 
-- The Windows backup uses a WAL-safe SQLite snapshot, Restic encryption, and a tested restore. The configured repository is on the same C: drive as the database, so it does not protect against losing that drive.
-- High-frequency laptop samples have a guarded manual pruning command. Automatic pruning is not enabled.
+- The Windows backup uses a WAL-safe SQLite snapshot, Restic encryption, and a tested restore. Add `RESTIC_SECONDARY_REPO` in `backup.env` to mirror backups off `C:` onto an external drive or remote target.
+- High-frequency `system_sample` pruning is available both manually (`telemetry-server prune --yes`) and automatically via `KAIRO_AUTO_PRUNE_DAYS` (set to `30` by `scripts/setup-kairo.ps1`).
 - Sleep and focus measures are estimates inferred from device events, not medical or diagnostic data.
-- The dashboard, read APIs, and settings routes do not yet have app-level authentication; `/v1/ingest` does require a device bearer token. Keep the server restricted to your own trusted devices until dashboard/API access control is added.
+- Configure an owner password (`telemetry-server set-password`) or `KAIRO_TRUST_TAILSCALE_SERVE=true` before exposing the hub on a shared tailnet; `/v1/ingest` always requires a per-device bearer token.
 - The planned Linux migration needs full-disk encryption, restricted file permissions, and a tested external-drive restore before it holds production data.
 
 ## Project map
