@@ -24,6 +24,8 @@ Kairo collects selected device activity, stores it in a SQLite database you cont
 **Name note:** Kairo is the product name. The command and crate are still named `telemetry-server`, and examples use `telemetry.db`; those technical identifiers remain stable for existing scripts and installations.
 
 > **Current setup:** Kairo needs a computer running the server and a private network connection through Tailscale. Setup still involves manual steps; guided setup and simpler device pairing are planned in [future.md](future.md).
+>
+> **Transparency note:** Kairo was designed, built, and iterated with AI coding assistance.
 
 ## How Kairo fits together
 
